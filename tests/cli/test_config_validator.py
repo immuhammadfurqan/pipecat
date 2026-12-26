@@ -74,6 +74,42 @@ class TestValidCascadeConfigs:
         )
         assert config.transports == ["telnyx", "smallwebrtc"]
 
+    def test_bot_type_inferred_telephony(self):
+        """Omitting --bot-type infers telephony from a telephony transport."""
+        config = validate_and_build_config(
+            name="call-bot",
+            transport=["twilio"],
+            mode="cascade",
+            stt="deepgram_stt",
+            llm="openai_llm",
+            tts="cartesia_tts",
+        )
+        assert config.bot_type == "telephony"
+
+    def test_bot_type_inferred_web(self):
+        """Omitting --bot-type infers web when all transports are WebRTC."""
+        config = validate_and_build_config(
+            name="web-bot",
+            transport=["smallwebrtc"],
+            mode="cascade",
+            stt="deepgram_stt",
+            llm="openai_llm",
+            tts="cartesia_tts",
+        )
+        assert config.bot_type == "web"
+
+    def test_bot_type_inferred_telephony_wins_over_webrtc(self):
+        """A telephony transport wins: twilio + smallwebrtc infers telephony."""
+        config = validate_and_build_config(
+            name="call-bot",
+            transport=["twilio", "smallwebrtc"],
+            mode="cascade",
+            stt="deepgram_stt",
+            llm="openai_llm",
+            tts="cartesia_tts",
+        )
+        assert config.bot_type == "telephony"
+
 
 class TestValidRealtimeConfigs:
     """Test valid realtime mode configurations."""
@@ -153,33 +189,33 @@ class TestTransportResolution:
         assert config.transports == ["daily_pstn_dialout"]
         assert config.daily_pstn_mode == "dial-out"
 
-    def test_twilio_daily_sip_dialin(self):
+    def test_sip_dialin(self):
         config = validate_and_build_config(
             name="bot",
             bot_type="telephony",
-            transport=["twilio_daily_sip"],
-            twilio_daily_sip_mode="dial-in",
+            transport=["sip"],
+            sip_mode="dial-in",
             mode="cascade",
             stt="deepgram_stt",
             llm="openai_llm",
             tts="cartesia_tts",
         )
-        assert config.transports == ["twilio_daily_sip_dialin"]
-        assert config.twilio_daily_sip_mode == "dial-in"
+        assert config.transports == ["sip_dialin"]
+        assert config.sip_mode == "dial-in"
 
-    def test_twilio_daily_sip_dialout(self):
+    def test_sip_dialout(self):
         config = validate_and_build_config(
             name="bot",
             bot_type="telephony",
-            transport=["twilio_daily_sip"],
-            twilio_daily_sip_mode="dial-out",
+            transport=["sip"],
+            sip_mode="dial-out",
             mode="cascade",
             stt="deepgram_stt",
             llm="openai_llm",
             tts="cartesia_tts",
         )
-        assert config.transports == ["twilio_daily_sip_dialout"]
-        assert config.twilio_daily_sip_mode == "dial-out"
+        assert config.transports == ["sip_dialout"]
+        assert config.sip_mode == "dial-out"
 
 
 class TestMissingFields:
@@ -190,9 +226,10 @@ class TestMissingFields:
             validate_and_build_config()
         errors = exc_info.value.errors
         assert any("--name" in e for e in errors)
-        assert any("--bot-type" in e for e in errors)
         assert any("--transport" in e for e in errors)
         assert any("--mode" in e for e in errors)
+        # --bot-type is no longer required: it's inferred from the transports.
+        assert not any("--bot-type is required" in e for e in errors)
 
     def test_missing_cascade_services(self):
         with pytest.raises(ConfigValidationError) as exc_info:
@@ -232,19 +269,19 @@ class TestMissingFields:
         errors = exc_info.value.errors
         assert any("--daily-pstn-mode" in e for e in errors)
 
-    def test_missing_twilio_daily_sip_mode(self):
+    def test_missing_sip_mode(self):
         with pytest.raises(ConfigValidationError) as exc_info:
             validate_and_build_config(
                 name="bot",
                 bot_type="telephony",
-                transport=["twilio_daily_sip"],
+                transport=["sip"],
                 mode="cascade",
                 stt="deepgram_stt",
                 llm="openai_llm",
                 tts="cartesia_tts",
             )
         errors = exc_info.value.errors
-        assert any("--twilio-daily-sip-mode" in e for e in errors)
+        assert any("--sip-mode" in e for e in errors)
 
 
 class TestInvalidValues:
@@ -369,7 +406,7 @@ class TestCrossFieldConstraints:
                 tts="cartesia_tts",
                 video="tavus_video",
             )
-        assert any("web bots" in e.lower() for e in exc_info.value.errors)
+        assert any("--video needs a transport" in e for e in exc_info.value.errors)
 
     def test_krisp_requires_cloud(self):
         with pytest.raises(ConfigValidationError) as exc_info:
@@ -386,6 +423,48 @@ class TestCrossFieldConstraints:
             )
         assert any("krisp" in e.lower() for e in exc_info.value.errors)
 
+    def test_min_agents_requires_cloud(self):
+        with pytest.raises(ConfigValidationError) as exc_info:
+            validate_and_build_config(
+                name="bot",
+                bot_type="web",
+                transport=["daily"],
+                mode="cascade",
+                stt="deepgram_stt",
+                llm="openai_llm",
+                tts="cartesia_tts",
+                deploy_to_cloud=False,
+                min_agents=1,
+            )
+        assert any("--min-agents requires" in e for e in exc_info.value.errors)
+
+    @pytest.mark.parametrize("value", [-1, True, "1", 1.5])
+    def test_min_agents_must_be_whole_number(self, value):
+        with pytest.raises(ConfigValidationError) as exc_info:
+            validate_and_build_config(
+                name="bot",
+                bot_type="web",
+                transport=["daily"],
+                mode="cascade",
+                stt="deepgram_stt",
+                llm="openai_llm",
+                tts="cartesia_tts",
+                min_agents=value,
+            )
+        assert any("--min-agents must be" in e for e in exc_info.value.errors)
+
+    def test_min_agents_defaults_to_zero(self):
+        config = validate_and_build_config(
+            name="bot",
+            bot_type="web",
+            transport=["daily"],
+            mode="cascade",
+            stt="deepgram_stt",
+            llm="openai_llm",
+            tts="cartesia_tts",
+        )
+        assert config.min_agents == 0
+
     def test_video_input_only_for_web(self):
         with pytest.raises(ConfigValidationError) as exc_info:
             validate_and_build_config(
@@ -398,9 +477,26 @@ class TestCrossFieldConstraints:
                 tts="cartesia_tts",
                 video_input=True,
             )
-        assert any(
-            "video-input" in e.lower() or "video input" in e.lower() for e in exc_info.value.errors
-        )
+        assert any("--video-input needs a transport" in e for e in exc_info.value.errors)
+
+    @pytest.mark.parametrize(
+        "video_args",
+        [{"video": "tavus_video"}, {"video_input": True}, {"video_output": True}],
+    )
+    def test_video_rejected_for_websocket(self, video_args):
+        """WebSocket carries audio only, so every video option needs another transport."""
+        with pytest.raises(ConfigValidationError) as exc_info:
+            validate_and_build_config(
+                name="bot",
+                bot_type="web",
+                transport=["websocket"],
+                mode="cascade",
+                stt="deepgram_stt",
+                llm="openai_llm",
+                tts="cartesia_tts",
+                **video_args,
+            )
+        assert any("needs a transport that carries video" in e for e in exc_info.value.errors)
 
     def test_telephony_transport_for_web_rejected(self):
         with pytest.raises(ConfigValidationError) as exc_info:
@@ -475,6 +571,22 @@ class TestCrossFieldConstraints:
         assert any(
             "client-server" in e.lower() and "client-framework" in e.lower()
             for e in exc_info.value.errors
+        )
+
+    def test_react_requires_client_server(self):
+        with pytest.raises(ConfigValidationError) as exc_info:
+            validate_and_build_config(
+                name="bot",
+                bot_type="web",
+                transport=["daily"],
+                mode="cascade",
+                stt="deepgram_stt",
+                llm="openai_llm",
+                tts="cartesia_tts",
+                client_framework="react",
+            )
+        assert any(
+            "client-server" in e.lower() and "react" in e.lower() for e in exc_info.value.errors
         )
 
     def test_multiple_errors_collected(self):
@@ -585,9 +697,20 @@ class TestConfigFile:
         with pytest.raises(json.JSONDecodeError):
             load_config_from_file(bad_file)
 
+    def test_load_file_with_non_ascii_content(self, tmp_path):
+        """A config written as UTF-8 with non-ASCII text loads unchanged."""
+        config_file = tmp_path / "config.json"
+        config_file.write_text(
+            json.dumps({"project_name": "café — 测试"}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+        loaded = load_config_from_file(config_file)
+        assert loaded["project_name"] == "café — 测试"
+
 
 def _parse_config_dict(file_data: dict) -> ProjectConfig:
-    """Simulate the merging logic from init_command: map config dict keys to
+    """Simulate the merging logic from resolve_scaffold_config: map config dict keys to
     validate_and_build_config kwargs, exactly as the CLI does after loading JSON."""
     return validate_and_build_config(
         name=file_data.get("name") or file_data.get("project_name"),
@@ -602,7 +725,7 @@ def _parse_config_dict(file_data: dict) -> ProjectConfig:
         client_framework=file_data.get("client_framework"),
         client_server=file_data.get("client_server"),
         daily_pstn_mode=file_data.get("daily_pstn_mode"),
-        twilio_daily_sip_mode=file_data.get("twilio_daily_sip_mode"),
+        sip_mode=file_data.get("sip_mode"),
         recording=file_data.get("recording", False),
         transcription=file_data.get("transcription", False),
         video_input=file_data.get("video_input", False),

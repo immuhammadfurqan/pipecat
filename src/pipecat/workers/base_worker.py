@@ -16,7 +16,7 @@ import dataclasses
 import time
 import uuid
 from dataclasses import dataclass
-from typing import Self
+from typing import TYPE_CHECKING, Self
 
 from loguru import logger
 
@@ -52,15 +52,21 @@ from pipecat.pipeline.job_context import (
     JobGroupContext,
     JobGroupError,
     JobGroupEvent,
+    JobGroupParams,
     JobGroupResponse,
+    JobParams,
     JobStatus,
+    resolve_job_params,
 )
 from pipecat.pipeline.job_decorator import _collect_job_handlers
 from pipecat.pipeline.worker_ready_decorator import _collect_worker_ready_handlers
 from pipecat.registry import WorkerRegistry
 from pipecat.registry.types import WorkerErrorData, WorkerReadyData
-from pipecat.utils.asyncio.task_manager import TaskManager, TaskManagerParams
+from pipecat.utils.asyncio.task_manager import BaseTaskManager
 from pipecat.utils.base_object import BaseObject
+
+if TYPE_CHECKING:
+    from pipecat.workers.runner import WorkerRunner
 
 
 @dataclass
@@ -68,10 +74,10 @@ class WorkerParams:
     """Configuration parameters for worker execution.
 
     Parameters:
-        loop: The asyncio event loop to use for worker execution.
+        task_manager: Task manager for handling asyncio tasks.
     """
 
-    loop: asyncio.AbstractEventLoop
+    task_manager: BaseTaskManager
 
 
 @dataclass
@@ -99,6 +105,17 @@ class WorkerActivationArgs:
         }
 
 
+#: Messages an inactive worker still receives: the ones that change whether it
+#: is active, and the ones that stop it. Gating these would leave it with no
+#: way to be woken or shut down.
+_ALWAYS_DELIVERED = (
+    BusActivateWorkerMessage,
+    BusDeactivateWorkerMessage,
+    BusEndWorkerMessage,
+    BusCancelWorkerMessage,
+)
+
+
 class BaseWorker(BaseObject, BusSubscriber):
     """Abstract base for workers in framework.
 
@@ -122,6 +139,8 @@ class BaseWorker(BaseObject, BusSubscriber):
       update.
     - ``on_job_update_requested(message)``: Called when the requester asks
       for a progress update.
+    - ``on_job_group_created(group)``: Called when this worker creates a
+      job group, before its requests go out.
     - ``on_job_completed(result)``: Called when all workers in a job group
       have responded.
     - ``on_job_error(message)``: Called when a worker errors and the group
@@ -147,6 +166,7 @@ class BaseWorker(BaseObject, BusSubscriber):
     - on_job_response: A worker sent a response.
     - on_job_update: A worker sent a progress update.
     - on_job_update_requested: Requester asked for a progress update.
+    - on_job_group_created: This worker created a job group.
     - on_job_completed: All workers in a job group responded.
     - on_job_error: A worker errored and the group was cancelled.
     - on_job_stream_start: A worker started streaming.
@@ -161,6 +181,8 @@ class BaseWorker(BaseObject, BusSubscriber):
         name: str | None = None,
         *,
         active: bool = True,
+        check_dangling_tasks: bool = True,
+        task_manager: BaseTaskManager | None = None,
     ):
         """Initialize the BaseWorker.
 
@@ -168,15 +190,31 @@ class BaseWorker(BaseObject, BusSubscriber):
             name: Unique name for this worker. If ``None``, an auto-generated
                 name is used (useful for instances that don't participate
                 in inter-worker communication).
-            active: Whether the worker starts active. Defaults to True.
+            active: Whether the worker starts out accepting bus messages
+                (see :attr:`active`). Starting one inactive is for
+                multi-worker setups where workers take turns: it stays out
+                of the way, doing nothing, until another worker or the
+                application activates it. Defaults to True.
+            check_dangling_tasks: Whether to warn about tasks left running when
+                the worker finishes. Only applies when the worker owns its task
+                manager; a worker sharing the runner's task manager leaves the
+                report to the runner.
+            task_manager: Optional task manager for handling asyncio tasks.
         """
-        super().__init__(name=name)
+        super().__init__(name=name, task_manager=task_manager)
+
+        # Only the owner of a task manager reports its dangling tasks. A worker
+        # that's handed its own task manager owns it; one that falls back to the
+        # runner's shared task manager does not (the runner reports instead).
+        self._check_dangling_tasks = check_dangling_tasks
+        self._owns_task_manager = task_manager is not None
 
         # Runner-provided context. Populated by ``attach()`` before
         # ``run()`` is called. Accessing ``self.bus`` / ``self.registry``
         # before ``attach()`` raises.
         self._bus: WorkerBus | None = None
         self._registry: WorkerRegistry | None = None
+        self._worker_runner: WorkerRunner | None = None
 
         # Activation. Pending activation is deferred until the worker
         # starts, then on_activated fires.
@@ -215,6 +253,7 @@ class BaseWorker(BaseObject, BusSubscriber):
         self._register_event_handler("on_job_response")
         self._register_event_handler("on_job_update")
         self._register_event_handler("on_job_update_requested")
+        self._register_event_handler("on_job_group_created")
         self._register_event_handler("on_job_completed")
         self._register_event_handler("on_job_error")
         self._register_event_handler("on_job_stream_start")
@@ -239,7 +278,20 @@ class BaseWorker(BaseObject, BusSubscriber):
 
     @property
     def active(self) -> bool:
-        """Whether this worker is currently active."""
+        """Whether this worker is accepting bus messages.
+
+        An active worker takes everything addressed to it. An inactive
+        one takes only activation, deactivation, end or cancel messages,
+        so no job request, frame or UI event reaches it and none of its
+        :meth:`on_bus_message` handling runs.
+
+        It matters mainly in multi-worker setups, where a worker is put
+        out of the way while the others carry on.
+
+        Registry watches sit outside this: ``@worker_ready`` handlers
+        fire from :class:`~pipecat.registry.WorkerRegistry` whatever this
+        returns, because they never travel over the bus.
+        """
         return self._active
 
     @property
@@ -262,6 +314,20 @@ class BaseWorker(BaseObject, BusSubscriber):
         if self._registry is None:
             raise RuntimeError(f"Worker '{self}': registry is not set; call attach() first.")
         return self._registry
+
+    @property
+    def worker_runner(self) -> "WorkerRunner":
+        """The runner this worker is attached to.
+
+        Use it to reach another worker on the same runner by name, e.g.
+        ``self.worker_runner.get_worker("ui-jobs")``.
+
+        Raises:
+            RuntimeError: If accessed before :meth:`attach` has been called.
+        """
+        if self._worker_runner is None:
+            raise RuntimeError(f"Worker '{self}': runner is not set; call attach() first.")
+        return self._worker_runner
 
     @property
     def started_at(self) -> float | None:
@@ -292,7 +358,13 @@ class BaseWorker(BaseObject, BusSubscriber):
         """Active job groups launched by this worker, keyed by job_id."""
         return self._job_groups
 
-    async def attach(self, *, registry: WorkerRegistry, bus: WorkerBus) -> None:
+    async def attach(
+        self,
+        *,
+        registry: WorkerRegistry,
+        bus: WorkerBus,
+        worker_runner: "WorkerRunner",
+    ) -> None:
         """Attach the worker to a runner-provided registry and bus.
 
         Called by the runner (typically from ``add_workers()``) before
@@ -304,9 +376,12 @@ class BaseWorker(BaseObject, BusSubscriber):
         Args:
             registry: The shared worker registry.
             bus: The shared worker bus.
+            worker_runner: The runner hosting the worker, reachable
+                afterwards as :attr:`worker_runner`.
         """
         self._registry = registry
         self._bus = bus
+        self._worker_runner = worker_runner
         await self._bus.subscribe(self)
 
     async def cleanup(self) -> None:
@@ -330,9 +405,7 @@ class BaseWorker(BaseObject, BusSubscriber):
         Args:
             params: Configuration parameters for worker execution.
         """
-        task_manager = TaskManager()
-        task_manager.setup(TaskManagerParams(loop=params.loop))
-        await super().setup(task_manager)
+        await super().setup(self._task_manager or params.task_manager)
 
         await self.start()
         try:
@@ -341,6 +414,7 @@ class BaseWorker(BaseObject, BusSubscriber):
             pass
         finally:
             await self.stop()
+            self._print_dangling_tasks()
 
     async def start(self) -> None:
         """Mark the worker as started, register, and activate if requested."""
@@ -354,12 +428,19 @@ class BaseWorker(BaseObject, BusSubscriber):
 
         Cancels all running job groups and reports any still-active
         job requests back to their requesters as ``CANCELLED``, so
-        parents aren't left waiting.
+        parents aren't left waiting, and cancels the handlers still
+        running for them, such as one holding a long-lived job open.
         """
         for job_id in list(self._job_groups.keys()):
             await self.cancel_job_group(job_id, reason=f"worker '{self}' stopped")
         for job_id in list(self._active_jobs.keys()):
             await self.send_job_response(job_id, status=JobStatus.CANCELLED)
+
+        # Cancel every handler still running, including any that may have
+        # already responded (so are no longer in ``_active_jobs``) but live on
+        # for some reason.
+        for task in list(self._job_handler_tasks.values()):
+            await self.cancel_task(task)
         self._finished_event.set()
 
     async def end(self, *, reason: str | None = None) -> None:
@@ -421,6 +502,26 @@ class BaseWorker(BaseObject, BusSubscriber):
             data: Information about the error.
         """
         pass
+
+    def accepts_bus_message(self, message: BusMessage) -> bool:
+        """Take bus messages only while active.
+
+        An inactive worker is handed only activation, deactivation, end
+        or cancel messages. Work addressed to it, and everything it
+        would merely observe, is dropped by the bus rather than reaching
+        :meth:`on_bus_message`.
+
+        Registry notifications are unaffected, since ``@worker_ready``
+        watches fire from :class:`~pipecat.registry.WorkerRegistry`
+        rather than travelling over the bus.
+
+        Args:
+            message: The bus message about to be delivered.
+
+        Returns:
+            Whether to deliver the message.
+        """
+        return self._active or isinstance(message, _ALWAYS_DELIVERED)
 
     async def on_bus_message(self, message: BusMessage) -> None:
         """Called for every bus message after built-in lifecycle handling.
@@ -494,6 +595,13 @@ class BaseWorker(BaseObject, BusSubscriber):
         """Called when the requester asks for a progress update.
 
         Override to send back a progress update via ``send_job_update()``.
+        """
+        pass
+
+    async def on_job_group_created(self, group: JobGroup) -> None:
+        """Called when this worker creates a job group, before its requests go out.
+
+        If this raises or is cancelled, the group is cancelled.
         """
         pass
 
@@ -596,7 +704,9 @@ class BaseWorker(BaseObject, BusSubscriber):
         """Activate a worker by name.
 
         The target worker's ``on_activated`` hook will be called
-        with the provided arguments.
+        with the provided arguments. The target need not be active
+        already: an activation reaches an inactive worker, which is what
+        lets it become active.
 
         Args:
             worker_name: The name of the worker to activate.
@@ -648,6 +758,7 @@ class BaseWorker(BaseObject, BusSubscriber):
         self,
         worker_name: str,
         *,
+        params: JobParams | None = None,
         name: str | None = None,
         payload: dict | None = None,
         timeout: float | None = None,
@@ -661,21 +772,32 @@ class BaseWorker(BaseObject, BusSubscriber):
 
         Args:
             worker_name: Name of the worker to send the job to.
-            name: Optional job name for routing to a named ``@job``
-                handler on the worker.
-            payload: Optional structured data describing the work.
-            timeout: Optional timeout in seconds. If set, the job is
-                automatically cancelled after this duration.
+            params: How to run the job. See :class:`JobParams`.
+            name: Job name.
+
+                .. deprecated:: 1.8.0
+                    Use ``params=JobParams(name=...)`` instead. Will be
+                    removed in 2.0.0.
+            payload: Structured data describing the work.
+
+                .. deprecated:: 1.8.0
+                    Use ``params=JobParams(payload=...)`` instead. Will be
+                    removed in 2.0.0.
+            timeout: Timeout in seconds.
+
+                .. deprecated:: 1.8.0
+                    Use ``params=JobParams(timeout=...)`` instead. Will be
+                    removed in 2.0.0.
 
         Returns:
             The generated job_id.
         """
+        job_params = resolve_job_params(
+            params, JobParams, name=name, payload=payload, timeout=timeout
+        )
         group = await self.create_job_group_and_request_job(
             [worker_name],
-            name=name,
-            payload=payload,
-            timeout=timeout,
-            cancel_on_error=True,
+            params=JobGroupParams(**job_params.model_dump()),
         )
         return group.job_id
 
@@ -683,6 +805,7 @@ class BaseWorker(BaseObject, BusSubscriber):
         self,
         worker_name: str,
         *,
+        params: JobParams | None = None,
         name: str | None = None,
         payload: dict | None = None,
         timeout: float | None = None,
@@ -699,17 +822,29 @@ class BaseWorker(BaseObject, BusSubscriber):
 
         Args:
             worker_name: Name of the worker to send the job to.
-            name: Optional job name for routing to a named ``@job``
-                handler on the worker.
-            payload: Optional structured data describing the work.
-            timeout: Optional timeout in seconds.
+            params: How to run the job. See :class:`JobParams`.
+            name: Job name.
+
+                .. deprecated:: 1.8.0
+                    Use ``params=JobParams(name=...)`` instead. Will be
+                    removed in 2.0.0.
+            payload: Structured data describing the work.
+
+                .. deprecated:: 1.8.0
+                    Use ``params=JobParams(payload=...)`` instead. Will be
+                    removed in 2.0.0.
+            timeout: Timeout in seconds.
+
+                .. deprecated:: 1.8.0
+                    Use ``params=JobParams(timeout=...)`` instead. Will be
+                    removed in 2.0.0.
 
         Returns:
             A ``JobContext`` to use with ``async with``.
 
         Example::
 
-            async with self.job("worker", payload=data) as t:
+            async with self.job("worker", params=JobParams(payload=data)) as t:
                 async for event in t:
                     if event.type == JobEvent.UPDATE:
                         print(event.data)
@@ -719,18 +854,19 @@ class BaseWorker(BaseObject, BusSubscriber):
         return JobContext(
             self,
             worker_name,
-            name=name,
-            payload=payload,
-            timeout=timeout,
+            params=resolve_job_params(
+                params, JobParams, name=name, payload=payload, timeout=timeout
+            ),
         )
 
     async def request_job_group(
         self,
         *worker_names: str,
+        params: JobGroupParams | None = None,
         name: str | None = None,
         payload: dict | None = None,
         timeout: float | None = None,
-        cancel_on_error: bool = True,
+        cancel_on_error: bool | None = None,
     ) -> str:
         """Send a job request to multiple workers (fire-and-forget).
 
@@ -741,13 +877,27 @@ class BaseWorker(BaseObject, BusSubscriber):
 
         Args:
             *worker_names: Names of the workers to send the job to.
-            name: Optional job name for routing to named ``@job``
-                handlers on the workers.
-            payload: Optional structured data describing the work.
-            timeout: Optional timeout in seconds. If set, the job is
-                automatically cancelled after this duration.
-            cancel_on_error: Whether to cancel the entire group if a
-                worker responds with an error status. Defaults to True.
+            params: How to run the group. See :class:`JobGroupParams`.
+            name: Job name.
+
+                .. deprecated:: 1.8.0
+                    Use ``params=JobGroupParams(name=...)`` instead. Will be
+                    removed in 2.0.0.
+            payload: Structured data describing the work.
+
+                .. deprecated:: 1.8.0
+                    Use ``params=JobGroupParams(payload=...)`` instead. Will
+                    be removed in 2.0.0.
+            timeout: Timeout in seconds.
+
+                .. deprecated:: 1.8.0
+                    Use ``params=JobGroupParams(timeout=...)`` instead. Will
+                    be removed in 2.0.0.
+            cancel_on_error: Whether a worker error cancels the group.
+
+                .. deprecated:: 1.8.0
+                    Use ``params=JobGroupParams(cancel_on_error=...)``
+                    instead. Will be removed in 2.0.0.
 
         Returns:
             The generated job_id shared by all workers in the group.
@@ -758,22 +908,28 @@ class BaseWorker(BaseObject, BusSubscriber):
                     f"{self} Expected worker name as str, got {type(worker_name).__name__}"
                 )
 
-        group = await self.create_job_group_and_request_job(
-            list(worker_names),
+        group_params = resolve_job_params(
+            params,
+            JobGroupParams,
             name=name,
             payload=payload,
             timeout=timeout,
             cancel_on_error=cancel_on_error,
+        )
+        group = await self.create_job_group_and_request_job(
+            list(worker_names),
+            params=group_params,
         )
         return group.job_id
 
     def job_group(
         self,
         *worker_names: str,
+        params: JobGroupParams | None = None,
         name: str | None = None,
         payload: dict | None = None,
         timeout: float | None = None,
-        cancel_on_error: bool = True,
+        cancel_on_error: bool | None = None,
     ) -> JobGroupContext:
         """Create a job group context manager.
 
@@ -788,19 +944,34 @@ class BaseWorker(BaseObject, BusSubscriber):
 
         Args:
             *worker_names: Names of the workers to send the job to.
-            name: Optional job name for routing to named ``@job``
-                handlers on the workers.
-            payload: Optional structured data describing the work.
-            timeout: Optional timeout in seconds.
-            cancel_on_error: Whether to cancel the group if a worker
-                errors. Defaults to True.
+            params: How to run the group. See :class:`JobGroupParams`.
+            name: Job name.
+
+                .. deprecated:: 1.8.0
+                    Use ``params=JobGroupParams(name=...)`` instead. Will be
+                    removed in 2.0.0.
+            payload: Structured data describing the work.
+
+                .. deprecated:: 1.8.0
+                    Use ``params=JobGroupParams(payload=...)`` instead. Will
+                    be removed in 2.0.0.
+            timeout: Timeout in seconds.
+
+                .. deprecated:: 1.8.0
+                    Use ``params=JobGroupParams(timeout=...)`` instead. Will
+                    be removed in 2.0.0.
+            cancel_on_error: Whether a worker error cancels the group.
+
+                .. deprecated:: 1.8.0
+                    Use ``params=JobGroupParams(cancel_on_error=...)``
+                    instead. Will be removed in 2.0.0.
 
         Returns:
             A ``JobGroupContext`` to use with ``async with``.
 
         Example::
 
-            async with self.job_group("w1", "w2", payload=data) as tg:
+            async with self.job_group("w1", "w2", params=JobGroupParams(payload=data)) as tg:
                 async for event in tg:
                     if event.type == JobGroupEvent.UPDATE:
                         print(f"{event.worker_name}: {event.data}")
@@ -814,13 +985,18 @@ class BaseWorker(BaseObject, BusSubscriber):
                     f"{self} Expected worker name as str, got {type(worker_name).__name__}"
                 )
 
-        return JobGroupContext(
-            self,
-            worker_names,
+        group_params = resolve_job_params(
+            params,
+            JobGroupParams,
             name=name,
             payload=payload,
             timeout=timeout,
             cancel_on_error=cancel_on_error,
+        )
+        return JobGroupContext(
+            self,
+            worker_names,
+            params=group_params,
         )
 
     async def cancel_job_group(self, job_id: str, *, reason: str | None = None) -> None:
@@ -832,7 +1008,10 @@ class BaseWorker(BaseObject, BusSubscriber):
         """
         group = self._job_groups.pop(job_id, None)
         if group:
-            if group.timeout_task:
+            # On the timeout path this runs on the timeout task itself, which is
+            # already on its last statement. Cancelling it here would abandon the
+            # rest of this method, leaving the group's waiter blocked forever.
+            if group.timeout_task and group.timeout_task is not asyncio.current_task():
                 await self.cancel_task(group.timeout_task)
             for worker_name in group.worker_names:
                 await self.send_bus_message(
@@ -841,6 +1020,29 @@ class BaseWorker(BaseObject, BusSubscriber):
                     )
                 )
             group.fail(reason)
+
+    async def request_cancel_job_group(self, job_id: str, *, reason: str | None = None) -> bool:
+        """Honor an externally requested cancellation, if the group allows it.
+
+        The door for cancellation asked for from outside the worker, by a client
+        UI or an operator endpoint, which :attr:`JobGroupParams.cancellable`
+        governs. Cancellation the worker decides on itself (shutdown, a timeout,
+        ``cancel_on_error``) goes straight to :meth:`cancel_job_group` and is
+        never refused.
+
+        Args:
+            job_id: The job identifier to cancel.
+            reason: Optional human-readable reason for cancellation.
+
+        Returns:
+            Whether the group was cancelled. False means it is unknown or
+            was dispatched as non-cancellable.
+        """
+        group = self._job_groups.get(job_id)
+        if group is None or not group.cancellable:
+            return False
+        await self.cancel_job_group(job_id, reason=reason)
+        return True
 
     async def request_job_update(self, job_id: str, worker_name: str) -> None:
         """Request a progress update from a worker.
@@ -857,10 +1059,11 @@ class BaseWorker(BaseObject, BusSubscriber):
         self,
         worker_names: list[str],
         *,
+        params: JobGroupParams | None = None,
         name: str | None = None,
         payload: dict | None = None,
         timeout: float | None = None,
-        cancel_on_error: bool = True,
+        cancel_on_error: bool | None = None,
     ) -> JobGroup:
         """Wait for workers to be ready, create a job group, and send requests.
 
@@ -871,12 +1074,27 @@ class BaseWorker(BaseObject, BusSubscriber):
 
         Args:
             worker_names: Names of the workers to send the job to.
-            name: Optional job name for routing to named handlers.
-            payload: Optional structured data describing the work.
-            timeout: Optional timeout in seconds. Covers both the
-                ready-wait and job execution.
-            cancel_on_error: Whether to cancel the group if a worker
-                errors. Defaults to True.
+            params: How to run the group. See :class:`JobGroupParams`.
+            name: Job name.
+
+                .. deprecated:: 1.8.0
+                    Use ``params=JobGroupParams(name=...)`` instead. Will be
+                    removed in 2.0.0.
+            payload: Structured data describing the work.
+
+                .. deprecated:: 1.8.0
+                    Use ``params=JobGroupParams(payload=...)`` instead. Will
+                    be removed in 2.0.0.
+            timeout: Timeout in seconds.
+
+                .. deprecated:: 1.8.0
+                    Use ``params=JobGroupParams(timeout=...)`` instead. Will
+                    be removed in 2.0.0.
+            cancel_on_error: Whether a worker error cancels the group.
+
+                .. deprecated:: 1.8.0
+                    Use ``params=JobGroupParams(cancel_on_error=...)``
+                    instead. Will be removed in 2.0.0.
 
         Returns:
             The created ``JobGroup``.
@@ -884,18 +1102,42 @@ class BaseWorker(BaseObject, BusSubscriber):
         Raises:
             JobGroupError: If workers are not ready within the timeout.
         """
+        group_params = resolve_job_params(
+            params,
+            JobGroupParams,
+            name=name,
+            payload=payload,
+            timeout=timeout,
+            cancel_on_error=cancel_on_error,
+        )
+        loop = asyncio.get_running_loop()
+        started = loop.time()
         all_ready = await self._wait_workers_ready(worker_names)
         try:
-            await asyncio.wait_for(all_ready, timeout=timeout)
+            await asyncio.wait_for(all_ready, timeout=group_params.timeout)
         except TimeoutError:
             raise JobGroupError("workers not ready within timeout")
 
-        group = self._create_job_group(
-            worker_names, timeout=timeout, cancel_on_error=cancel_on_error
-        )
+        # The timeout covers the wait for readiness too, so the job has what is left of it.
+        timeout = group_params.timeout
+        if timeout is not None:
+            timeout = max(timeout - (loop.time() - started), 0.0)
+        group = self._create_job_group(worker_names, params=group_params, timeout=timeout)
 
-        for worker_name in worker_names:
-            await self._send_job_request(worker_name, group.job_id, job_name=name, payload=payload)
+        try:
+            await self.on_job_group_created(group)
+            await self._call_event_handler("on_job_group_created", group)
+            for worker_name in worker_names:
+                await self._send_job_request(
+                    worker_name,
+                    group.job_id,
+                    job_name=group_params.name,
+                    payload=group_params.payload,
+                )
+        except BaseException:
+            # The caller never gets the group, so nothing else would close it.
+            await asyncio.shield(self.cancel_job_group(group.job_id, reason="request not sent"))
+            raise
 
         return group
 
@@ -1010,6 +1252,8 @@ class BaseWorker(BaseObject, BusSubscriber):
     async def send_job_stream_end(self, job_id: str, data: dict | None = None) -> None:
         """End the current stream and mark this worker's job as complete.
 
+        After sending, the job is removed from the set of active jobs.
+
         Args:
             job_id: The identifier of the job being streamed.
             data: Optional final metadata.
@@ -1028,6 +1272,7 @@ class BaseWorker(BaseObject, BusSubscriber):
                 data=data,
             )
         )
+        self._active_jobs.pop(job_id, None)
 
     async def _register_ready(self) -> None:
         """Register this worker as ready in the shared registry.
@@ -1203,6 +1448,14 @@ class BaseWorker(BaseObject, BusSubscriber):
                 await handler(message)
         except asyncio.CancelledError:
             pass
+        except Exception as e:
+            if job_id in self._active_jobs:
+                await self.send_job_response(
+                    job_id,
+                    response={"error": str(e)},
+                    status=JobStatus.ERROR,
+                )
+            raise
         finally:
             self._job_handler_tasks.pop(job_id, None)
 
@@ -1210,6 +1463,7 @@ class BaseWorker(BaseObject, BusSubscriber):
         self, message: BusJobResponseMessage | BusJobResponseUrgentMessage
     ) -> None:
         """Handle a job response and track group completion."""
+        self._mark_worker_terminated(message.job_id, message.source)
         await self.on_job_response(message)
         await self._call_event_handler("on_job_response", message)
 
@@ -1226,6 +1480,18 @@ class BaseWorker(BaseObject, BusSubscriber):
                 return
 
         await self._track_job_group_response(message.job_id, message.source, message.response)
+
+    def _mark_worker_terminated(self, job_id: str, worker_name: str) -> None:
+        """Record that a worker of a group has reached a terminal state.
+
+        A worker terminates either by responding or by ending its stream.
+        ``cancel_job_group`` reads this to tell apart the workers a
+        cancellation actually cut short from those that had already
+        finished on their own.
+        """
+        group = self._job_groups.get(job_id)
+        if group:
+            group.terminated.add(worker_name)
 
     async def _handle_job_update(
         self, message: BusJobUpdateMessage | BusJobUpdateUrgentMessage
@@ -1280,6 +1546,7 @@ class BaseWorker(BaseObject, BusSubscriber):
 
     async def _handle_job_stream_end(self, message: BusJobStreamEndMessage) -> None:
         """Handle the end of a streaming job response."""
+        self._mark_worker_terminated(message.job_id, message.source)
         await self.on_job_stream_end(message)
         await self._call_event_handler("on_job_stream_end", message)
         self._push_job_group_event(
@@ -1291,12 +1558,16 @@ class BaseWorker(BaseObject, BusSubscriber):
         self,
         worker_names: list[str],
         *,
-        timeout: float | None = None,
-        cancel_on_error: bool = True,
+        params: JobGroupParams,
+        timeout: float | None,
     ) -> JobGroup:
         job_id = str(uuid.uuid4())
         group = JobGroup(
-            job_id=job_id, worker_names=set(worker_names), cancel_on_error=cancel_on_error
+            job_id=job_id,
+            worker_names=list(worker_names),
+            cancel_on_error=params.cancel_on_error,
+            label=params.label,
+            cancellable=params.cancellable,
         )
         self._job_groups[job_id] = group
 
@@ -1357,7 +1628,7 @@ class BaseWorker(BaseObject, BusSubscriber):
 
     def _push_job_group_event(self, job_id: str, event: JobGroupEvent) -> None:
         group = self._job_groups.get(job_id)
-        if group and group.event_queue:
+        if group:
             group.event_queue.put_nowait(event)
 
     async def _track_job_group_response(
@@ -1367,7 +1638,7 @@ class BaseWorker(BaseObject, BusSubscriber):
         group = self._job_groups.get(job_id)
         if group:
             group.responses[source] = response or {}
-            if group.responses.keys() >= group.worker_names:
+            if group.responses.keys() >= set(group.worker_names):
                 if group.timeout_task:
                     await self.cancel_task(group.timeout_task)
                 del self._job_groups[job_id]
@@ -1375,3 +1646,10 @@ class BaseWorker(BaseObject, BusSubscriber):
                 await self.on_job_completed(result)
                 await self._call_event_handler("on_job_completed", result)
                 group.complete()
+
+    def _print_dangling_tasks(self) -> None:
+        """Warn about tasks left running on the task manager this worker owns."""
+        if self._check_dangling_tasks and self._owns_task_manager:
+            tasks = [t.get_name() for t in self.task_manager.current_tasks()]
+            if tasks:
+                logger.warning(f"{self} dangling tasks detected: {tasks}")

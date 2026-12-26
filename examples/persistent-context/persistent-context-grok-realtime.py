@@ -15,7 +15,6 @@ Grok's Realtime Voice Agent API. It allows:
 This is useful for building voice agents that remember past conversations.
 """
 
-import asyncio
 import glob
 import json
 import os
@@ -24,9 +23,13 @@ from datetime import datetime
 from dotenv import load_dotenv
 from loguru import logger
 
-from pipecat.frames.frames import LLMRunFrame
+from pipecat.frames.frames import (
+    FunctionCallResultProperties,
+    LLMMessagesUpdateFrame,
+    LLMRunFrame,
+)
 from pipecat.pipeline.pipeline import Pipeline
-from pipecat.pipeline.worker import PipelineParams, PipelineWorker
+from pipecat.pipeline.worker import PipelineWorker, ProcessorUnusablePolicy
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
     LLMContextAggregatorPair,
@@ -36,10 +39,7 @@ from pipecat.runner.utils import create_transport
 from pipecat.services.llm_service import FunctionCallParams
 from pipecat.services.xai.realtime.events import SessionProperties, TurnDetection
 from pipecat.services.xai.realtime.llm import GrokRealtimeLLMService
-from pipecat.transports.base_transport import BaseTransport, TransportParams
-from pipecat.transports.daily.transport import DailyParams
-from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
-from pipecat.transports.websocket.server import WebsocketServerParams
+from pipecat.transports.base_transport import BaseTransport
 from pipecat.workers.runner import WorkerRunner
 
 load_dotenv(override=True)
@@ -82,9 +82,11 @@ async def save_conversation(params: FunctionCallParams):
     )
     try:
         with open(filename, "w") as file:
-            messages = params.context.get_messages()
-            # Remove the last message (the save instruction)
-            messages.pop()
+            messages = list(params.context.get_messages())
+            # Leave out the user's request to save. It may not be in the context yet, in
+            # which case the last message is the bot's previous reply, which we keep.
+            if messages and messages[-1]["role"] == "user":
+                messages.pop()
             json.dump(messages, file, indent=2)
         await params.result_callback({"success": True})
     except Exception as e:
@@ -97,50 +99,37 @@ async def load_conversation(params: FunctionCallParams, filename: str):
     Args:
         filename: The filename of the conversation history to load.
     """
+    logger.debug(f"loading conversation from {filename}")
+    try:
+        with open(filename) as file:
+            messages = json.load(file)
+    except Exception as e:
+        await params.result_callback({"success": False, "error": str(e)})
+        return
 
-    async def _reset():
-        logger.debug(f"loading conversation from {filename}")
-        try:
-            with open(filename) as file:
-                params.context.set_messages(json.load(file))
-                await params.llm.reset_conversation()
-                # Manually create a response since we've reset the conversation
-                await params.llm._create_response()
-        except Exception as e:
-            await params.result_callback({"success": False, "error": str(e)})
+    async def replace_context():
+        await params.pipeline_worker.queue_frame(
+            LLMMessagesUpdateFrame(messages=messages, run_llm=True)
+        )
 
-    asyncio.create_task(_reset())
+    # This call belongs to the conversation being replaced, so let it finish first.
+    await params.result_callback(
+        {"success": True},
+        properties=FunctionCallResultProperties(run_llm=False, on_context_updated=replace_context),
+    )
 
 
 # Define the tools schema
 
 
 # Transport configuration - no local VAD needed since Grok has server-side VAD
-transport_params = {
-    "eval": lambda: WebsocketServerParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "daily": lambda: DailyParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "twilio": lambda: FastAPIWebsocketParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "webrtc": lambda: TransportParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-}
 
 
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     logger.info("Starting Grok Realtime persistent context bot")
 
     session_properties = SessionProperties(
-        voice="Ara",
+        voice="rex",
         turn_detection=TurnDetection(type="server_vad"),
         instructions="""You are a helpful and friendly AI assistant powered by Grok.
 
@@ -177,7 +166,6 @@ Remember, your responses should be short - just one or two sentences usually."""
     )
     user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
         context,
-        realtime_service_mode=True,
     )
 
     pipeline = Pipeline(
@@ -192,9 +180,13 @@ Remember, your responses should be short - just one or two sentences usually."""
 
     worker = PipelineWorker(
         pipeline,
-        params=PipelineParams(enable_metrics=True, enable_usage_metrics=True),
         idle_timeout_secs=runner_args.pipeline_idle_timeout_secs,
+        processor_unusable_policy=ProcessorUnusablePolicy.END,
     )
+
+    runner = WorkerRunner(handle_sigint=runner_args.handle_sigint)
+
+    await runner.add_workers(worker)
 
     @transport.event_handler("on_client_connected")
     async def on_client_connected(transport, client):
@@ -204,17 +196,14 @@ Remember, your responses should be short - just one or two sentences usually."""
     @transport.event_handler("on_client_disconnected")
     async def on_client_disconnected(transport, client):
         logger.info("Client disconnected")
-        await worker.cancel()
+        await runner.cancel()
 
-    runner = WorkerRunner(handle_sigint=runner_args.handle_sigint)
-
-    await runner.add_workers(worker)
     await runner.run()
 
 
 async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat Cloud."""
-    transport = await create_transport(runner_args, transport_params)
+    transport = await create_transport(runner_args)
     await run_bot(transport, runner_args)
 
 

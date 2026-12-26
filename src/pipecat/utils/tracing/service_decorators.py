@@ -11,12 +11,14 @@ rich information about service execution including configuration,
 parameters, and performance metrics.
 """
 
+import asyncio
 import functools
 import inspect
 import json
 import logging
+import time
 from collections.abc import Callable
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
 # Type imports for type checking only
 if TYPE_CHECKING:
@@ -24,16 +26,32 @@ if TYPE_CHECKING:
     from opentelemetry import trace
 
 from pipecat.frames.frames import (
+    CancelFrame,
+    EndFrame,
+    FunctionCallCancelFrame,
+    FunctionCallInProgressFrame,
+    FunctionCallResultFrame,
+    InterruptionFrame,
+    LLMFullResponseEndFrame,
+    LLMFullResponseStartFrame,
+    LLMTextFrame,
     MetricsFrame,
+    ProposedUserStartedSpeakingFrame,
+    TranscriptionFinalizedFrame,
     TranscriptionFrame,
+    TTSAudioRawFrame,
     TTSStoppedFrame,
+    TTSTextFrame,
+    UserStartedSpeakingFrame,
     UserStoppedSpeakingFrame,
     VADUserStartedSpeakingFrame,
+    VADUserStoppedSpeakingFrame,
 )
-from pipecat.metrics.metrics import TTFBMetricsData
+from pipecat.metrics.metrics import LLMTokenUsage, TTFBMetricsData
 from pipecat.processors.aggregators.llm_context import NOT_GIVEN
-from pipecat.processors.frame_processor import FrameDirection
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.utils.tracing.service_attributes import (
+    _get_provider_name_from_service_name,
     add_gemini_live_span_attributes,
     add_llm_span_attributes,
     add_openai_realtime_span_attributes,
@@ -48,6 +66,7 @@ if is_tracing_available():
 
 T = TypeVar("T")
 R = TypeVar("R")
+P = TypeVar("P", bound=type[FrameProcessor])
 
 
 def _get_model_name(service) -> str:
@@ -119,6 +138,46 @@ def _get_parent_service_context(self):
     return context_api.get_current()
 
 
+def _get_system_instruction(service, context) -> str | None:
+    """Resolve the effective system instruction for tracing (internal use only).
+
+    System instructions can live on the LLM service (``settings.system_instruction``,
+    the norm — and the composed source of truth, see
+    ``LLMService._compose_system_instruction``) or be supplied as an initial
+    system message in the context. The service setting takes priority,
+    matching service behavior.
+
+    Args:
+        service: The LLM service instance.
+        context: The universal ``LLMContext``, or None.
+
+    Returns:
+        The system instruction text, or None if none is present.
+    """
+    system_instruction = getattr(getattr(service, "settings", None), "system_instruction", None)
+    if system_instruction:
+        return system_instruction
+
+    if not context:
+        return None
+
+    # Fall back to extracting from context messages
+    ctx_messages = context.get_messages()
+    if ctx_messages:
+        first = ctx_messages[0]
+        if isinstance(first, dict) and first.get("role") == "system":
+            content = first.get("content")
+            if isinstance(content, str):
+                return content
+            elif isinstance(content, list):
+                return " ".join(
+                    part.get("text", "")
+                    for part in content
+                    if isinstance(part, dict) and part.get("type") == "text"
+                )
+    return None
+
+
 def _add_token_usage_to_span(span, token_usage):
     """Add token usage metrics to a span (internal use only).
 
@@ -151,7 +210,23 @@ def _add_token_usage_to_span(span, token_usage):
                 token_usage["cache_creation_input_tokens"],
             )
         if "reasoning_tokens" in token_usage and token_usage["reasoning_tokens"] is not None:
-            span.set_attribute("gen_ai.usage.reasoning_tokens", token_usage["reasoning_tokens"])
+            span.set_attribute(
+                "gen_ai.usage.reasoning.output_tokens", token_usage["reasoning_tokens"]
+            )
+        if "input_audio_tokens" in token_usage and token_usage["input_audio_tokens"] is not None:
+            span.set_attribute("gen_ai.usage.audio.input_tokens", token_usage["input_audio_tokens"])
+        if "output_audio_tokens" in token_usage and token_usage["output_audio_tokens"] is not None:
+            span.set_attribute(
+                "gen_ai.usage.audio.output_tokens", token_usage["output_audio_tokens"]
+            )
+        if (
+            "cache_read_input_audio_tokens" in token_usage
+            and token_usage["cache_read_input_audio_tokens"] is not None
+        ):
+            span.set_attribute(
+                "gen_ai.usage.audio.cache_read.input_tokens",
+                token_usage["cache_read_input_audio_tokens"],
+            )
     else:
         # Handle LLMTokenUsage object
         span.set_attribute("gen_ai.usage.input_tokens", getattr(token_usage, "prompt_tokens", 0))
@@ -170,7 +245,34 @@ def _add_token_usage_to_span(span, token_usage):
 
         reasoning_tokens = getattr(token_usage, "reasoning_tokens", None)
         if reasoning_tokens is not None:
-            span.set_attribute("gen_ai.usage.reasoning_tokens", reasoning_tokens)
+            span.set_attribute("gen_ai.usage.reasoning.output_tokens", reasoning_tokens)
+
+        input_audio_tokens = getattr(token_usage, "input_audio_tokens", None)
+        if input_audio_tokens is not None:
+            span.set_attribute("gen_ai.usage.audio.input_tokens", input_audio_tokens)
+
+        output_audio_tokens = getattr(token_usage, "output_audio_tokens", None)
+        if output_audio_tokens is not None:
+            span.set_attribute("gen_ai.usage.audio.output_tokens", output_audio_tokens)
+
+        cache_read_input_audio_tokens = getattr(token_usage, "cache_read_input_audio_tokens", None)
+        if cache_read_input_audio_tokens is not None:
+            span.set_attribute(
+                "gen_ai.usage.audio.cache_read.input_tokens", cache_read_input_audio_tokens
+            )
+
+
+def _add_stt_usage_to_span(span, usage):
+    """Add STT usage metrics to a span (internal use only).
+
+    Args:
+        span: The span to add usage metrics to.
+        usage: ``STTUsage`` object with audio seconds.
+    """
+    if not is_tracing_available() or usage is None:
+        return
+
+    span.set_attribute("metrics.audio_seconds", usage.audio_seconds)
 
 
 def traced_tts(func: Callable | None = None, *, name: str | None = None) -> Callable:
@@ -207,6 +309,7 @@ def traced_tts(func: Callable | None = None, *, name: str | None = None) -> Call
 
         def end_tts_span(service, context_id, *, interrupted=False):
             """End the TTS span for ``context_id`` if still open. Idempotent."""
+            getattr(service, "_tts_texts", {}).pop(context_id, None)
             entry = service._tts_spans.pop(context_id, None)
             if not entry:
                 return
@@ -217,6 +320,18 @@ def traced_tts(func: Callable | None = None, *, name: str | None = None) -> Call
                 span.end()
             except Exception as e:
                 logging.warning(f"Error closing TTS span: {e}")
+
+        def apply_text_attributes(service, span, texts):
+            """Set the accumulated text attributes on a TTS span.
+
+            One audio context (and thus one span) typically receives
+            several ``run_tts`` calls — one per aggregated sentence — so
+            the attributes always reflect the full accumulated text, not
+            just the latest call. Streamed tokens carry their own spacing.
+            """
+            separator = "" if service._is_streaming_tokens else " "
+            span.set_attribute("text", separator.join(texts))
+            span.set_attribute("metrics.character_count", sum(len(t) for t in texts))
 
         def install_audio_context_patches(service):
             """Install per-instance wrappers on the audio-context methods.
@@ -257,6 +372,7 @@ def traced_tts(func: Callable | None = None, *, name: str | None = None) -> Call
                 return
             service.__tts_tracing_patches_installed__ = True
             service._tts_spans = {}
+            service._tts_texts = {}
 
             orig_create = service.create_audio_context
             orig_append = service.append_to_audio_context
@@ -282,6 +398,14 @@ def traced_tts(func: Callable | None = None, *, name: str | None = None) -> Call
                             settings=settings,
                             operation_name="tts",
                         )
+
+                        # Apply any text buffered by run_tts before the span
+                        # existed — some services (e.g. the ElevenLabs
+                        # websocket path) create the audio context inside
+                        # run_tts, after the text-attach hook has run.
+                        texts = service._tts_texts.get(context_id)
+                        if texts:
+                            apply_text_attributes(service, span, texts)
                     except Exception as e:
                         logging.warning(f"Error opening TTS span: {e}")
                 return await orig_create(context_id)
@@ -293,6 +417,7 @@ def traced_tts(func: Callable | None = None, *, name: str | None = None) -> Call
                         if isinstance(frame, TTSStoppedFrame):
                             entry["span"].end()
                             service._tts_spans.pop(context_id, None)
+                            service._tts_texts.pop(context_id, None)
                     except Exception as e:
                         logging.warning(f"Error updating TTS span: {e}")
                 return await orig_append(context_id, frame)
@@ -304,7 +429,7 @@ def traced_tts(func: Callable | None = None, *, name: str | None = None) -> Call
                 if not isinstance(frame, MetricsFrame):
                     return
                 try:
-                    playing_id = getattr(service, "_playing_context_id", None)
+                    playing_id = service._audio_context_manager.playing_context_id
                     if playing_id is None:
                         return
                     entry = service._tts_spans.get(playing_id)
@@ -319,6 +444,7 @@ def traced_tts(func: Callable | None = None, *, name: str | None = None) -> Call
                     logging.warning(f"Error recording TTS ttfb from MetricsFrame: {e}")
 
             async def traced_remove_audio_context(context_id):
+                service._tts_texts.pop(context_id, None)
                 entry = service._tts_spans.pop(context_id, None)
                 if entry:
                     try:
@@ -332,7 +458,7 @@ def traced_tts(func: Callable | None = None, *, name: str | None = None) -> Call
                 return await orig_completed(context_id)
 
             def traced_reset_active_audio_context():
-                playing_id = getattr(service, "_playing_context_id", None)
+                playing_id = service._audio_context_manager.playing_context_id
                 if playing_id is not None:
                     end_tts_span(service, playing_id, interrupted=True)
                 return orig_reset_active()
@@ -360,20 +486,32 @@ def traced_tts(func: Callable | None = None, *, name: str | None = None) -> Call
                 await original_setup(self, setup)
                 install_audio_context_patches(self)
 
-            setattr(patched_setup, "__tts_tracing_setup_wrapped__", True)
+            setattr(patched_setup, "__tts_tracing_setup_wrapped__", True)  # noqa: B010
             owner.setup = patched_setup
 
         def attach_run_tts_attributes(service, text, args, kwargs):
-            """Attach text-specific attributes to the in-flight TTS span."""
+            """Attach text-specific attributes to the in-flight TTS span.
+
+            Texts accumulate per audio context: with sentence aggregation,
+            one span covers several ``run_tts`` calls. The text may also
+            arrive before the span exists — some services create the audio
+            context inside ``run_tts`` — in which case it is buffered here
+            and applied by ``create_audio_context`` once the span opens.
+            """
             if not getattr(service, "_tracing_enabled", False):
                 return
             try:
+                if not text:
+                    return
+                buffers = getattr(service, "_tts_texts", None)
+                if buffers is None:
+                    return
                 context_id = args[0] if args else kwargs.get("context_id")
+                texts = buffers.setdefault(context_id, [])
+                texts.append(text)
                 entry = getattr(service, "_tts_spans", {}).get(context_id)
-                if entry and text:
-                    span = entry["span"]
-                    span.set_attribute("text", text)
-                    span.set_attribute("metrics.character_count", len(text))
+                if entry:
+                    apply_text_attributes(service, entry["span"], texts)
             except Exception as e:
                 logging.warning(f"Error attaching TTS text to span: {e}")
 
@@ -381,9 +519,10 @@ def traced_tts(func: Callable | None = None, *, name: str | None = None) -> Call
             """Build the wrapper around ``run_tts`` that adds per-call attributes.
 
             Span lifetime is owned by the audio-context patches. This
-            wrapper only attaches the text and character count to the
-            span that was opened by ``create_audio_context`` just
-            before ``run_tts`` was invoked.
+            wrapper only records the call's text against the audio
+            context, accumulating across calls; the attributes land on
+            the span opened by ``create_audio_context`` whether that
+            happened before this call or happens inside it.
             """
             if is_async_generator:
 
@@ -435,6 +574,8 @@ def traced_stt(func: Callable | None = None, *, name: str | None = None) -> Call
     - Transcription text and final status
     - Language information
     - Performance metrics like TTFB
+    - Usage metrics (audio seconds) when the service reports them via
+      ``start_stt_usage_metrics``
 
     The span is scoped to one STT segment, from
     ``VADUserStartedSpeakingFrame`` (or the first ``TranscriptionFrame``
@@ -458,6 +599,20 @@ def traced_stt(func: Callable | None = None, *, name: str | None = None) -> Call
         return _noop_decorator if func is None else _noop_decorator(func)
 
     def decorator(f):
+        def attach_pending_usage(state):
+            """Attach accumulated usage to the open span and clear it.
+
+            Called at every span-close site so usage can't bleed into a
+            later span. Usage is accumulated (rather than attached as it
+            arrives) because services emit it just before pushing the
+            finalized transcript — at which point the span may not be
+            open yet — and a single span may cover several usage events.
+            """
+            usage = state.get("pending_usage")
+            if usage is not None:
+                _add_stt_usage_to_span(state["span"], usage)
+                state["pending_usage"] = None
+
         def patch_push_frame(owner):
             """Wrap ``owner.push_frame`` to drive the STT span lifecycle.
 
@@ -563,6 +718,10 @@ def traced_stt(func: Callable | None = None, *, name: str | None = None) -> Call
                 and closes on ``finalized=True``. Multiple finalized
                 transcripts in a single turn produce multiple spans.
 
+                A finalization confirmed after its text arrives as a
+                ``TranscriptionFinalizedFrame`` and closes the span the
+                same way.
+
                 For services that never set ``frame.finalized=True``
                 (e.g. Deepgram, which only marks it via
                 ``confirm_finalize()``), the span closes on
@@ -592,6 +751,7 @@ def traced_stt(func: Callable | None = None, *, name: str | None = None) -> Call
                         state["segments"] = []
                         return
                     state["span"].set_attribute("stt.incomplete", True)
+                    attach_pending_usage(state)
                     state["span"].end()
                     state["span"] = None
                     state["segment_start_time"] = None
@@ -617,16 +777,34 @@ def traced_stt(func: Callable | None = None, *, name: str | None = None) -> Call
                     if frame.user_id:
                         span.set_attribute("user_id", frame.user_id)
                     if frame.finalized:
+                        attach_pending_usage(state)
                         span.end()
                         state["span"] = None
                         state["segment_start_time"] = None
                         state["segments"] = []
+                elif isinstance(frame, TranscriptionFinalizedFrame):
+                    # The finalization arrived after its text, so the span
+                    # holding that text closes here rather than on a transcript.
+                    span = state["span"]
+                    if span is None:
+                        return
+                    span.set_attribute("is_final", True)
+                    attach_pending_usage(state)
+                    span.end()
+                    state["span"] = None
+                    state["segment_start_time"] = None
+                    state["segments"] = []
 
             @functools.wraps(original_push_frame)
             async def patched_push_frame(self, frame, direction=FrameDirection.DOWNSTREAM):
                 state = getattr(self, "_stt_span_state", None)
                 if state is None:
-                    state = {"span": None, "segment_start_time": None, "segments": []}
+                    state = {
+                        "span": None,
+                        "segment_start_time": None,
+                        "segments": [],
+                        "pending_usage": None,
+                    }
                     self._stt_span_state = state
 
                 if getattr(self, "_tracing_enabled", False):
@@ -643,7 +821,7 @@ def traced_stt(func: Callable | None = None, *, name: str | None = None) -> Call
                     except Exception as e:
                         logging.warning(f"Error in STT post-push tracing: {e}")
 
-            setattr(patched_push_frame, "__stt_tracing_push_frame_wrapped__", True)
+            setattr(patched_push_frame, "__stt_tracing_push_frame_wrapped__", True)  # noqa: B010
             owner.push_frame = patched_push_frame
 
         def patch_stop_ttfb_metrics(owner):
@@ -680,6 +858,7 @@ def traced_stt(func: Callable | None = None, *, name: str | None = None) -> Call
                     return
                 try:
                     span = state["span"]
+                    attach_pending_usage(state)
                     span.end(end_time=int(end_time * 1e9))
                     state["span"] = None
                     state["segment_start_time"] = None
@@ -687,8 +866,45 @@ def traced_stt(func: Callable | None = None, *, name: str | None = None) -> Call
                 except Exception as e:
                     logging.warning(f"Error in STT stop_ttfb_metrics tracing: {e}")
 
-            setattr(patched_stop, "__stt_tracing_stop_ttfb_wrapped__", True)
+            setattr(patched_stop, "__stt_tracing_stop_ttfb_wrapped__", True)  # noqa: B010
             owner.stop_ttfb_metrics = patched_stop
+
+        def patch_start_stt_usage_metrics(owner):
+            """Wrap ``owner.start_stt_usage_metrics`` to accumulate usage for the span.
+
+            Usage is merged into the span state's ``pending_usage`` and
+            attached when the span closes (see ``attach_pending_usage``).
+            Values are summed across events.
+            """
+            original_start = owner.start_stt_usage_metrics
+            if getattr(original_start, "__stt_tracing_usage_wrapped__", False):
+                return
+
+            @functools.wraps(original_start)
+            async def patched_start(self, usage):
+                await original_start(self, usage)
+                if not getattr(self, "_tracing_enabled", False):
+                    return
+                try:
+                    state = getattr(self, "_stt_span_state", None)
+                    if state is None:
+                        state = {
+                            "span": None,
+                            "segment_start_time": None,
+                            "segments": [],
+                            "pending_usage": None,
+                        }
+                        self._stt_span_state = state
+                    pending = state.get("pending_usage")
+                    if pending is None:
+                        state["pending_usage"] = usage.model_copy()
+                    else:
+                        pending.audio_seconds += usage.audio_seconds
+                except Exception as e:
+                    logging.warning(f"Error in STT usage tracing: {e}")
+
+            setattr(patched_start, "__stt_tracing_usage_wrapped__", True)  # noqa: B010
+            owner.start_stt_usage_metrics = patched_start
 
         class _TracedSTTDescriptor:
             """Class-level descriptor that wires up STT tracing at class definition time.
@@ -696,15 +912,17 @@ def traced_stt(func: Callable | None = None, *, name: str | None = None) -> Call
             ``__set_name__`` fires when the class body finishes evaluating,
             giving us a chance to wrap the owner's ``push_frame`` so that
             VAD, transcription, and finalization events drive the span
-            lifecycle, and to wrap ``stop_ttfb_metrics`` so the
-            TTFB-timeout path can attach metrics and close the span when
-            no finalized transcript ever arrives. The decorated method
+            lifecycle, to wrap ``stop_ttfb_metrics`` so the TTFB-timeout
+            path can attach metrics and close the span when no finalized
+            transcript ever arrives, and to wrap ``start_stt_usage_metrics``
+            so usage lands on the span at close. The decorated method
             itself runs unchanged.
             """
 
             def __set_name__(self, owner, attr_name):
                 patch_push_frame(owner)
                 patch_stop_ttfb_metrics(owner)
+                patch_start_stt_usage_metrics(owner)
                 setattr(owner, attr_name, f)
 
         return _TracedSTTDescriptor()
@@ -835,27 +1053,7 @@ def traced_llm(func: Callable | None = None, *, name: str | None = None) -> Call
 
                             # Handle system message for different services
                             # settings.system_instruction takes priority (matches service behavior)
-                            system_message = None
-                            if hasattr(self, "_settings") and getattr(
-                                self._settings, "system_instruction", None
-                            ):
-                                system_message = self._settings.system_instruction
-                            else:
-                                # Fall back to extracting from context messages
-                                ctx_messages = context.get_messages()
-                                if ctx_messages:
-                                    first = ctx_messages[0]
-                                    if isinstance(first, dict) and first.get("role") == "system":
-                                        content = first.get("content")
-                                        if isinstance(content, str):
-                                            system_message = content
-                                        elif isinstance(content, list):
-                                            system_message = " ".join(
-                                                part.get("text", "")
-                                                for part in content
-                                                if isinstance(part, dict)
-                                                and part.get("type") == "text"
-                                            )
+                            system_message = _get_system_instruction(self, context)
 
                             # Use given_fields() defensively in case a service doesn't
                             # initialize all settings.
@@ -940,15 +1138,12 @@ def traced_llm(func: Callable | None = None, *, name: str | None = None) -> Call
 def traced_gemini_live(operation: str) -> Callable:
     """Trace Gemini Live service methods with operation-specific attributes.
 
-    This decorator automatically captures relevant information based on the operation type:
-
-    - llm_setup: Configuration, tools definitions, and system instructions
-    - llm_tool_call: Function call information
-    - llm_tool_result: Function execution results
-    - llm_response: Complete LLM response with usage and output
+    The only operation left is ``llm_setup``: configuration, tool definitions
+    and the system instruction, recorded when the session is set up. Replies
+    and tool calls are traced by :func:`traced_realtime_llm`.
 
     Args:
-        operation: The operation name (matches the event type being handled).
+        operation: The operation name. Only ``"llm_setup"`` is meaningful.
 
     Returns:
         Wrapped method with Gemini Live specific tracing.
@@ -1059,133 +1254,16 @@ def traced_gemini_live(operation: str) -> Callable:
                                     if tools_list:
                                         operation_attrs["tools"] = tools_list
 
-                            # Capture system instruction information
-                            system_instruction = getattr(self, "_system_instruction", None)
+                            # Capture the effective system instruction:
+                            # settings.system_instruction takes priority, else
+                            # an initial system message from the context.
+                            system_instruction = _get_system_instruction(
+                                self, getattr(self, "_context", None)
+                            )
                             if system_instruction:
-                                operation_attrs["system_instruction"] = system_instruction[
+                                operation_attrs["gen_ai.system_instructions"] = system_instruction[
                                     :500
                                 ]  # Truncate if very long
-
-                            # Capture context system instructions if available
-                            if hasattr(self, "_context") and self._context:
-                                try:
-                                    context_system = self._context.extract_system_instructions()
-                                    if context_system:
-                                        operation_attrs["context_system_instruction"] = (
-                                            context_system[:500]
-                                        )  # Truncate if very long
-                                except Exception as e:
-                                    logging.warning(
-                                        f"Error extracting context system instructions: {e}"
-                                    )
-
-                        elif operation == "llm_tool_call" and args:
-                            # Extract tool call information
-                            msg = args[0] if args else None
-                            if msg and hasattr(msg, "tool_call") and msg.tool_call.function_calls:
-                                function_calls = msg.tool_call.function_calls
-                                if function_calls:
-                                    # Add information about the first function call
-                                    call = function_calls[0]
-                                    operation_attrs["tool.function_name"] = call.name
-                                    operation_attrs["tool.call_id"] = call.id
-                                    operation_attrs["tool.calls_count"] = len(function_calls)
-
-                                    # Add all function names being called
-                                    all_function_names = [c.name for c in function_calls]
-                                    operation_attrs["tool.all_function_names"] = ",".join(
-                                        all_function_names
-                                    )
-
-                                    # Add arguments for the first call (truncated if too long)
-                                    try:
-                                        args_str = json.dumps(call.args) if call.args else "{}"
-                                        if len(args_str) > 1000:
-                                            args_str = args_str[:1000] + "..."
-                                        operation_attrs["tool.arguments"] = args_str
-                                    except Exception:
-                                        operation_attrs["tool.arguments"] = str(call.args)[:1000]
-
-                        elif operation == "llm_tool_result" and args:
-                            # Extract tool result information
-                            tool_result_message = args[0] if args else None
-                            if tool_result_message and isinstance(tool_result_message, dict):
-                                # Extract the tool call information
-                                tool_call_id = tool_result_message.get("tool_call_id")
-                                tool_call_name = tool_result_message.get("tool_call_name")
-                                result_content = tool_result_message.get("content")
-
-                                if tool_call_id:
-                                    operation_attrs["tool.call_id"] = tool_call_id
-                                if tool_call_name:
-                                    operation_attrs["tool.function_name"] = tool_call_name
-
-                                # Parse and capture the result
-                                if result_content:
-                                    try:
-                                        result = json.loads(result_content)
-                                        # Serialize the result, truncating if too long
-                                        result_str = json.dumps(result)
-                                        if len(result_str) > 2000:  # Larger limit for results
-                                            result_str = result_str[:2000] + "..."
-                                        operation_attrs["tool.result"] = result_str
-
-                                        # Add result status/success indicator if present
-                                        if isinstance(result, dict):
-                                            if "error" in result:
-                                                operation_attrs["tool.result_status"] = "error"
-                                            elif "success" in result:
-                                                operation_attrs["tool.result_status"] = "success"
-                                            else:
-                                                operation_attrs["tool.result_status"] = "completed"
-
-                                    except json.JSONDecodeError:
-                                        operation_attrs["tool.result"] = (
-                                            f"Invalid JSON: {str(result_content)[:500]}"
-                                        )
-                                        operation_attrs["tool.result_status"] = "parse_error"
-                                    except Exception as e:
-                                        operation_attrs["tool.result"] = (
-                                            f"Error processing result: {str(e)}"
-                                        )
-                                        operation_attrs["tool.result_status"] = "processing_error"
-
-                        elif operation == "llm_response" and args:
-                            # Extract usage and response metadata from turn complete event
-                            msg = args[0] if args else None
-                            if msg and hasattr(msg, "usage_metadata") and msg.usage_metadata:
-                                usage = msg.usage_metadata
-
-                                # Token usage - basic attributes for span visibility
-                                if hasattr(usage, "prompt_token_count"):
-                                    operation_attrs["tokens.prompt"] = usage.prompt_token_count or 0
-                                if hasattr(usage, "response_token_count"):
-                                    operation_attrs["tokens.completion"] = (
-                                        usage.response_token_count or 0
-                                    )
-                                if hasattr(usage, "total_token_count"):
-                                    operation_attrs["tokens.total"] = usage.total_token_count or 0
-
-                            # Get output text and modality from service state
-                            text = getattr(self, "_bot_text_buffer", "")
-                            audio_text = getattr(self, "_llm_output_buffer", "")
-
-                            if text:
-                                # TEXT modality
-                                operation_attrs["output"] = text
-                                operation_attrs["output_modality"] = "TEXT"
-                            elif audio_text:
-                                # AUDIO modality
-                                operation_attrs["output"] = audio_text
-                                operation_attrs["output_modality"] = "AUDIO"
-
-                            # Add turn completion status
-                            if (
-                                msg
-                                and hasattr(msg, "server_content")
-                                and msg.server_content.turn_complete
-                            ):
-                                operation_attrs["turn_complete"] = True
 
                         # Add all attributes to the span
                         add_gemini_live_span_attributes(
@@ -1199,26 +1277,6 @@ def traced_gemini_live(operation: str) -> Callable:
                             settings=settings,
                             **operation_attrs,
                         )
-
-                        # For llm_response operation, also handle token usage metrics
-                        if operation == "llm_response" and hasattr(self, "start_llm_usage_metrics"):
-                            msg = args[0] if args else None
-                            if msg and hasattr(msg, "usage_metadata") and msg.usage_metadata:
-                                usage = msg.usage_metadata
-                                # Create LLMTokenUsage object
-                                from pipecat.metrics.metrics import LLMTokenUsage
-
-                                tokens = LLMTokenUsage(
-                                    prompt_tokens=usage.prompt_token_count or 0,
-                                    completion_tokens=usage.response_token_count or 0,
-                                    total_tokens=usage.total_token_count or 0,
-                                )
-                                _add_token_usage_to_span(current_span, tokens)
-
-                        # Capture TTFB metric if available
-                        ttfb = getattr(getattr(self, "_metrics", None), "ttfb", None)
-                        if ttfb is not None:
-                            current_span.set_attribute("metrics.ttfb", ttfb)
 
                         # Run the original function
                         fn_called = True
@@ -1245,14 +1303,12 @@ def traced_gemini_live(operation: str) -> Callable:
 def traced_openai_realtime(operation: str) -> Callable:
     """Trace OpenAI Realtime service methods with operation-specific attributes.
 
-    This decorator automatically captures relevant information based on the operation type:
-
-    - llm_setup: Session configuration and tools
-    - llm_request: Context and input messages
-    - llm_response: Usage metadata, output, and function calls
+    The only operation left is ``llm_setup``: session configuration, tools and
+    instructions, recorded when the session is created. Replies and tool calls
+    are traced by :func:`traced_realtime_llm`.
 
     Args:
-        operation: The operation name (matches the event type being handled).
+        operation: The operation name. Only ``"llm_setup"`` is meaningful.
 
     Returns:
         Wrapped method with OpenAI Realtime specific tracing.
@@ -1323,94 +1379,23 @@ def traced_openai_realtime(operation: str) -> Callable:
                                 try:
                                     context_tools = getattr(self._context, "tools", None)
                                     if context_tools and not operation_attrs.get("tools"):
-                                        operation_attrs["tools"] = context_tools
-                                        operation_attrs["tools_serialized"] = json.dumps(
-                                            context_tools
-                                        )
+                                        tools = None
+                                        if hasattr(self, "get_llm_adapter"):
+                                            adapter = self.get_llm_adapter()
+                                            tools = adapter.from_standard_tools(context_tools)
+
+                                        if tools is not None and tools is not NOT_GIVEN:
+                                            operation_attrs["tools"] = tools
+                                            try:
+                                                operation_attrs["tools_serialized"] = json.dumps(
+                                                    tools
+                                                )
+                                            except Exception as e:
+                                                logging.warning(
+                                                    f"Error serializing OpenAI Realtime tools: {e}"
+                                                )
                                 except Exception as e:
                                     logging.warning(f"Error extracting context tools: {e}")
-
-                        elif operation == "llm_request":
-                            # Capture context messages being sent
-                            if hasattr(self, "_context") and self._context:
-                                try:
-                                    messages = self.get_llm_adapter().get_messages_for_logging(
-                                        self._context
-                                    )
-                                    if messages:
-                                        operation_attrs["context_messages"] = json.dumps(messages)
-                                except Exception as e:
-                                    logging.warning(f"Error getting context messages: {e}")
-
-                        elif operation == "llm_response" and args:
-                            # Extract usage and response metadata
-                            evt = args[0] if args else None
-                            if evt and hasattr(evt, "response"):
-                                response = evt.response
-
-                                # Token usage - basic attributes for span visibility
-                                if hasattr(response, "usage"):
-                                    usage = response.usage
-                                    if hasattr(usage, "input_tokens"):
-                                        operation_attrs["tokens.prompt"] = usage.input_tokens
-                                    if hasattr(usage, "output_tokens"):
-                                        operation_attrs["tokens.completion"] = usage.output_tokens
-                                    if hasattr(usage, "total_tokens"):
-                                        operation_attrs["tokens.total"] = usage.total_tokens
-
-                                # Response status and metadata
-                                if hasattr(response, "status"):
-                                    operation_attrs["response.status"] = response.status
-
-                                if hasattr(response, "id"):
-                                    operation_attrs["response.id"] = response.id
-
-                                # Output items and extract transcript for output field
-                                if hasattr(response, "output") and response.output:
-                                    operation_attrs["response.output_items"] = len(response.output)
-
-                                    # Extract assistant transcript and function calls
-                                    assistant_transcript = ""
-                                    function_calls = []
-
-                                    for item in response.output:
-                                        if (
-                                            hasattr(item, "content")
-                                            and item.content
-                                            and hasattr(item, "role")
-                                            and item.role == "assistant"
-                                        ):
-                                            for content in item.content:
-                                                if (
-                                                    hasattr(content, "transcript")
-                                                    and content.transcript
-                                                ):
-                                                    assistant_transcript += content.transcript + " "
-
-                                        elif hasattr(item, "type") and item.type == "function_call":
-                                            function_call_info = {
-                                                "name": getattr(item, "name", "unknown"),
-                                                "call_id": getattr(item, "call_id", "unknown"),
-                                            }
-                                            if hasattr(item, "arguments"):
-                                                args_str = item.arguments
-                                                if len(args_str) > 500:
-                                                    args_str = args_str[:500] + "..."
-                                                function_call_info["arguments"] = args_str
-                                            function_calls.append(function_call_info)
-
-                                    if assistant_transcript.strip():
-                                        operation_attrs["output"] = assistant_transcript.strip()
-
-                                    if function_calls:
-                                        operation_attrs["function_calls"] = function_calls
-                                        operation_attrs["function_calls.count"] = len(
-                                            function_calls
-                                        )
-                                        all_names = [call["name"] for call in function_calls]
-                                        operation_attrs["function_calls.all_names"] = ",".join(
-                                            all_names
-                                        )
 
                         # Add all attributes to the span
                         add_openai_realtime_span_attributes(
@@ -1420,26 +1405,6 @@ def traced_openai_realtime(operation: str) -> Callable:
                             operation_name=operation,
                             **operation_attrs,
                         )
-
-                        # For llm_response operation, also handle token usage metrics
-                        if operation == "llm_response" and hasattr(self, "start_llm_usage_metrics"):
-                            evt = args[0] if args else None
-                            if evt and hasattr(evt, "response") and hasattr(evt.response, "usage"):
-                                usage = evt.response.usage
-                                # Create LLMTokenUsage object
-                                from pipecat.metrics.metrics import LLMTokenUsage
-
-                                tokens = LLMTokenUsage(
-                                    prompt_tokens=getattr(usage, "input_tokens", 0),
-                                    completion_tokens=getattr(usage, "output_tokens", 0),
-                                    total_tokens=getattr(usage, "total_tokens", 0),
-                                )
-                                _add_token_usage_to_span(current_span, tokens)
-
-                            # Capture TTFB metric if available
-                            ttfb = getattr(getattr(self, "_metrics", None), "ttfb", None)
-                            if ttfb is not None:
-                                current_span.set_attribute("metrics.ttfb", ttfb)
 
                         # Run the original function
                         fn_called = True
@@ -1461,3 +1426,523 @@ def traced_openai_realtime(operation: str) -> Callable:
         return wrapper
 
     return decorator
+
+
+#
+# Realtime (speech-to-speech) LLM tracing
+#
+
+_REALTIME_TOOL_ATTR_MAX_CHARS = 2000
+_REALTIME_REPLY_EXPORT_GRACE_SECS = 2.0
+
+
+def _sum_token_usage(total: LLMTokenUsage | None, usage: LLMTokenUsage) -> LLMTokenUsage:
+    """Add a usage report to a running total, field by field.
+
+    Services that report usage in parts (Nova Sonic's partial ``usageEvent``
+    reports, Gemini's per-call reports on a held thinking turn) are summed
+    into one figure for the reply. A field that neither report sets stays
+    ``None``, so "not reported" is kept apart from zero.
+    """
+    if total is None:
+        return usage.model_copy()
+
+    def add(a, b):
+        if a is None:
+            return b
+        if b is None:
+            return a
+        return a + b
+
+    return LLMTokenUsage(
+        prompt_tokens=total.prompt_tokens + usage.prompt_tokens,
+        completion_tokens=total.completion_tokens + usage.completion_tokens,
+        total_tokens=total.total_tokens + usage.total_tokens,
+        cache_read_input_tokens=add(total.cache_read_input_tokens, usage.cache_read_input_tokens),
+        cache_creation_input_tokens=add(
+            total.cache_creation_input_tokens, usage.cache_creation_input_tokens
+        ),
+        reasoning_tokens=add(total.reasoning_tokens, usage.reasoning_tokens),
+        input_audio_tokens=add(total.input_audio_tokens, usage.input_audio_tokens),
+        output_audio_tokens=add(total.output_audio_tokens, usage.output_audio_tokens),
+        cache_read_input_audio_tokens=add(
+            total.cache_read_input_audio_tokens, usage.cache_read_input_audio_tokens
+        ),
+    )
+
+
+def _join_text_pieces(pieces: list[tuple[str, bool]]) -> str:
+    """Join text pieces, adding a space between pieces that don't carry their own."""
+    out = ""
+    for text, includes_spaces in pieces:
+        if not text:
+            continue
+        if includes_spaces or not out:
+            out += text
+        else:
+            out += " " + text
+    return out.strip()
+
+
+def _json_truncated(value: Any) -> str:
+    """Serialize ``value`` as JSON for a span attribute, truncated to a sane size."""
+    try:
+        text = json.dumps(value, default=str)
+    except Exception:
+        text = str(value)
+    if len(text) > _REALTIME_TOOL_ATTR_MAX_CHARS:
+        text = text[:_REALTIME_TOOL_ATTR_MAX_CHARS] + "..."
+    return text
+
+
+class _RealtimeReply:
+    """One model reply of a realtime service, from end of user speech to reply end.
+
+    The span is opened when the reply starts and exported later, once the data
+    that arrives after the reply ends (usage, the user transcript) is in, or
+    the grace period runs out.
+    """
+
+    def __init__(self, span, start_ns: int, answers_speech: bool, seq: int):
+        self.span = span
+        self.start_ns = start_ns
+        self.end_ns: int | None = None
+        self.answers_speech = answers_speech
+        self.seq = seq
+        self.interrupted = False
+        self.input_pieces: list[str] = []
+        self.llm_text: list[tuple[str, bool]] = []
+        self.tts_text: list[tuple[str, bool]] = []
+        self.had_audio = False
+        self.ttfb: float | None = None
+        self.usage: LLMTokenUsage | None = None
+        self.grace_task: asyncio.Task | None = None
+        self.exported = False
+
+    @property
+    def complete(self) -> bool:
+        """Whether the reply can be exported before the grace period runs out.
+
+        Usage is reported once, so a reply that answers no speech is done when
+        it has usage. A reply that answers speech is never complete early: the
+        user's transcript comes in pieces (Gemini Live sends one frame per
+        sentence, plus a trailing fragment on a timeout), and nothing marks
+        the last one. It waits for the grace period or the next reply.
+        """
+        return self.usage is not None and not self.answers_speech
+
+
+class _RealtimeLLMTraceState:
+    """Per-service state for :func:`traced_realtime_llm`.
+
+    Everything here changes synchronously, from the frame handlers and the
+    usage hook. Frames reach a realtime service's ``push_frame`` from several
+    of its tasks, so no state change may ``await`` partway through.
+    """
+
+    def __init__(self):
+        self.reply: _RealtimeReply | None = None
+        self.pending: _RealtimeReply | None = None
+        self.seq = 0
+        # Speech end since the previous reply opened, in seconds, plus the turn
+        # context that was current when it ended.
+        self.speech_end: float | None = None
+        self.speech_end_turn_ctx = None
+        # Earliest speech onset since the last speech end, in seconds.
+        self.speech_onset: float | None = None
+        # Whether the user has spoken since the last reply that answered them
+        # opened. Speech not yet answered keeps its transcripts out of the
+        # replies around it.
+        self.user_started_since_reply = True
+        # Data that arrived while no reply was open, kept for the next one.
+        self.held_ttfb: float | None = None
+        self.held_text: list[tuple[str, bool]] = []
+        self.held_tts_text: list[tuple[str, bool]] = []
+        self.held_transcript: list[str] = []
+        self.tool_spans: dict[str, Any] = {}
+
+
+def traced_realtime_llm(cls: P) -> P:
+    """Trace a realtime (speech-to-speech) LLM service, one span per reply.
+
+    A realtime model takes audio in and sends audio out; there is no separate
+    speech-to-text stage to measure. So instead of ``stt`` and per-handler
+    ``llm_response`` spans, the service gets:
+
+    - one ``llm_response`` span per reply, from the end of the user's speech to
+      the end of the reply (or the interruption), nested inside its ``turn``
+      span. The user's transcript and the reply text are attributes on it,
+      along with token usage, TTFB and the modalities.
+    - one ``llm_tool_call`` span per function call, beside the reply.
+
+    A reply opens on ``LLMFullResponseStartFrame``, or on the first
+    ``FunctionCallInProgressFrame`` when no Start came first. It ends on
+    ``LLMFullResponseEndFrame`` or ``InterruptionFrame`` and is exported once
+    its late data (usage, the user's transcript) is in: at once for a reply
+    that answers no speech, otherwise when the next reply opens or after a
+    short grace period.
+
+    The decorator wraps the class's ``push_frame`` (reading each frame after
+    the original push), ``start_llm_usage_metrics`` and ``cleanup``. It checks
+    ``_tracing_enabled`` when called and is idempotent, so subclasses inherit
+    one wrapping. Only frames the service itself pushes drive the spans:
+    downstream frames, plus the ``TranscriptionFrame`` realtime services push
+    upstream.
+
+    Args:
+        cls: The realtime LLM service class.
+
+    Returns:
+        The same class, with the tracing wrappers installed.
+    """
+    if not is_tracing_available():
+        return cls
+
+    if getattr(cls, "__realtime_llm_tracing_wrapped__", False):
+        return cls
+
+    def get_state(service) -> _RealtimeLLMTraceState:
+        state = getattr(service, "_realtime_llm_trace_state", None)
+        if state is None:
+            state = _RealtimeLLMTraceState()
+            service._realtime_llm_trace_state = state
+        return state
+
+    def turn_context(service):
+        return _get_turn_context(service) or _get_parent_service_context(service)
+
+    def discard_held(state: _RealtimeLLMTraceState):
+        state.held_ttfb = None
+        state.held_text = []
+        state.held_tts_text = []
+
+    def export_reply(service, state: _RealtimeLLMTraceState, reply: _RealtimeReply):
+        """Set the reply's attributes and end its span at the recorded end time."""
+        if reply.exported:
+            return
+        reply.exported = True
+        grace_task = reply.grace_task
+        reply.grace_task = None
+        if grace_task is not None and grace_task is not asyncio.current_task():
+            grace_task.cancel()
+        if state.pending is reply:
+            state.pending = None
+        if state.reply is reply:
+            state.reply = None
+        span = reply.span
+        try:
+            span.set_attribute("gen_ai.output.type", "speech" if reply.had_audio else "text")
+            output = _join_text_pieces(reply.llm_text or reply.tts_text)
+            if output:
+                span.set_attribute("output", output)
+            span.set_attribute("output_modality", "AUDIO" if reply.had_audio else "TEXT")
+            if reply.input_pieces:
+                span.set_attribute("input", " ".join(p.strip() for p in reply.input_pieces))
+                span.set_attribute("input_modality", "AUDIO")
+            if reply.ttfb is not None:
+                span.set_attribute("metrics.ttfb", reply.ttfb)
+                span.set_attribute("gen_ai.response.time_to_first_chunk", reply.ttfb)
+            if reply.usage is not None:
+                _add_token_usage_to_span(span, reply.usage)
+            span.set_attribute("llm.interrupted", reply.interrupted)
+        except Exception as e:
+            logging.warning(f"Error setting realtime llm_response attributes: {e}")
+        end_ns = reply.end_ns if reply.end_ns is not None else time.time_ns()
+        span.end(end_time=max(end_ns, reply.start_ns))
+
+    def export_if_complete(service, state: _RealtimeLLMTraceState):
+        pending = state.pending
+        if pending is not None and pending.complete:
+            export_reply(service, state, pending)
+
+    def schedule_grace_export(service, state: _RealtimeLLMTraceState, reply: _RealtimeReply):
+        """Export the pending reply after the grace period, unless it was already exported.
+
+        Exporting the reply cancels the timer without awaiting it, so no state
+        change has to ``await``. The timer still checks that its reply is the
+        one waiting, in case it runs before the cancellation lands.
+        """
+
+        async def grace():
+            await asyncio.sleep(_REALTIME_REPLY_EXPORT_GRACE_SECS)
+            if state.pending is reply and not reply.exported:
+                export_reply(service, state, reply)
+
+        try:
+            reply.grace_task = service.create_task(grace(), name="realtime-llm-trace-export")
+        except Exception as e:
+            logging.warning(f"Error scheduling realtime llm_response export: {e}")
+            export_reply(service, state, reply)
+
+    def end_reply(service, state: _RealtimeLLMTraceState, end_ns: int, interrupted: bool):
+        """Record the end of the open reply and move it to pending."""
+        reply = state.reply
+        if reply is None:
+            return
+        reply.end_ns = max(end_ns, reply.start_ns)
+        reply.interrupted = interrupted
+        state.reply = None
+        if state.pending is not None and state.pending is not reply:
+            export_reply(service, state, state.pending)
+        state.pending = reply
+        if reply.complete:
+            export_reply(service, state, reply)
+        else:
+            schedule_grace_export(service, state, reply)
+
+    def open_reply(service, state: _RealtimeLLMTraceState):
+        if state.pending is not None:
+            export_reply(service, state, state.pending)
+        speech_end = state.speech_end
+        answers_speech = speech_end is not None
+        start_secs = speech_end if speech_end is not None else time.time()
+        parent = (state.speech_end_turn_ctx if answers_speech else None) or turn_context(service)
+        tracer = trace.get_tracer("pipecat")
+        start_ns = int(start_secs * 1e9)
+        span = tracer.start_span("llm_response", context=parent, start_time=start_ns)
+        state.seq += 1
+        reply = _RealtimeReply(span, start_ns, answers_speech, state.seq)
+        try:
+            span.set_attribute(
+                "gen_ai.provider.name",
+                _get_provider_name_from_service_name(service.__class__.__name__),
+            )
+            span.set_attribute("gen_ai.request.model", _get_model_name(service))
+            span.set_attribute("gen_ai.operation.name", "chat")
+        except Exception as e:
+            logging.warning(f"Error setting realtime llm_response attributes: {e}")
+        # Data that arrived before the start frame belongs to this reply.
+        reply.ttfb = state.held_ttfb
+        reply.llm_text = list(state.held_text)
+        reply.tts_text = list(state.held_tts_text)
+        if answers_speech and state.held_transcript:
+            reply.input_pieces = list(state.held_transcript)
+            state.held_transcript = []
+        discard_held(state)
+        state.speech_end = None
+        state.speech_end_turn_ctx = None
+        # speech_onset is kept: a user already speaking when the reply starts
+        # ends it at their onset, clamped to the reply's own start.
+        if answers_speech:
+            # This reply answers the user's speech; what they say from now on
+            # is theirs. A reply that answers no speech (a tool follow-up)
+            # leaves an utterance already under way to the reply that will
+            # answer it.
+            state.user_started_since_reply = False
+        state.reply = reply
+
+    def mark_pending_interrupted(state: _RealtimeLLMTraceState):
+        """Mark a reply the service ended itself on interruption.
+
+        The OpenAI family pushes ``LLMFullResponseEndFrame`` from its
+        interruption handler, so the reply has already ended when the
+        ``InterruptionFrame`` passes. The user's speech onset falling inside
+        the reply tells that End apart from one that ended the reply normally
+        before the user spoke.
+        """
+        pending = state.pending
+        onset = state.speech_onset
+        if pending is None or pending.exported or pending.end_ns is None or onset is None:
+            return
+        onset_ns = int(onset * 1e9)
+        if onset_ns < pending.end_ns:
+            pending.interrupted = True
+            pending.end_ns = max(onset_ns, pending.start_ns)
+
+    def interrupted_end_ns(state: _RealtimeLLMTraceState) -> int:
+        """When an interrupted reply ends: the user's speech onset, if known."""
+        if state.speech_onset is not None:
+            return int(state.speech_onset * 1e9)
+        return time.time_ns()
+
+    def note_speech_onset(state: _RealtimeLLMTraceState, onset: float):
+        if state.speech_onset is None or onset < state.speech_onset:
+            state.speech_onset = onset
+        state.user_started_since_reply = True
+        discard_held(state)
+
+    def note_speech_end(service, state: _RealtimeLLMTraceState, end: float):
+        state.speech_end = end
+        state.speech_end_turn_ctx = _get_turn_context(service)
+        state.speech_onset = None
+        discard_held(state)
+
+    def handle_transcript(service, state: _RealtimeLLMTraceState, text: str):
+        """Route a user transcript to the reply it answers, or hold it for the next."""
+        if not text:
+            return
+        target = state.reply or state.pending
+        if target is not None and not state.user_started_since_reply:
+            target.input_pieces.append(text)
+        else:
+            state.held_transcript.append(text)
+
+    def close_all(service, state: _RealtimeLLMTraceState):
+        """Close everything still open: pipeline end or service cleanup."""
+        reply = state.reply
+        if reply is not None:
+            reply.end_ns = max(time.time_ns(), reply.start_ns)
+            reply.interrupted = True
+            export_reply(service, state, reply)
+        if state.pending is not None:
+            export_reply(service, state, state.pending)
+        for span in list(state.tool_spans.values()):
+            try:
+                span.set_attribute("tool.cancelled", True)
+                span.end()
+            except Exception as e:
+                logging.warning(f"Error ending realtime llm_tool_call span: {e}")
+        state.tool_spans = {}
+
+    def handle_tool_frame(service, state: _RealtimeLLMTraceState, frame):
+        if isinstance(frame, FunctionCallInProgressFrame):
+            if frame.tool_call_id in state.tool_spans:
+                return
+            tracer = trace.get_tracer("pipecat")
+            span = tracer.start_span("llm_tool_call", context=turn_context(service))
+            span.set_attribute("gen_ai.operation.name", "execute_tool")
+            span.set_attribute("gen_ai.tool.name", frame.function_name)
+            span.set_attribute("gen_ai.tool.call.id", frame.tool_call_id)
+            span.set_attribute("gen_ai.tool.call.arguments", _json_truncated(frame.arguments))
+            state.tool_spans[frame.tool_call_id] = span
+        elif isinstance(frame, FunctionCallResultFrame):
+            properties = frame.properties
+            if properties is not None and not properties.is_final:
+                return
+            span = state.tool_spans.pop(frame.tool_call_id, None)
+            if span is None:
+                return
+            span.set_attribute("gen_ai.tool.call.result", _json_truncated(frame.result))
+            if frame.error:
+                span.set_attribute("error.type", "tool_error")
+                span.set_status(trace.Status(trace.StatusCode.ERROR, frame.error))
+            span.end()
+        elif isinstance(frame, FunctionCallCancelFrame):
+            span = state.tool_spans.pop(frame.tool_call_id, None)
+            if span is None:
+                return
+            span.set_attribute("tool.cancelled", True)
+            span.end()
+
+    def handle_frame(service, state: _RealtimeLLMTraceState, frame, direction):
+        if direction == FrameDirection.UPSTREAM:
+            if isinstance(frame, TranscriptionFrame):
+                handle_transcript(service, state, frame.text)
+            return
+
+        if isinstance(frame, LLMFullResponseStartFrame):
+            if state.reply is None:
+                open_reply(service, state)
+        elif isinstance(frame, LLMFullResponseEndFrame):
+            end_reply(service, state, time.time_ns(), interrupted=False)
+        elif isinstance(frame, InterruptionFrame):
+            if state.reply is not None:
+                end_reply(service, state, interrupted_end_ns(state), interrupted=True)
+            else:
+                mark_pending_interrupted(state)
+            discard_held(state)
+        elif isinstance(frame, VADUserStoppedSpeakingFrame):
+            note_speech_end(service, state, frame.timestamp - frame.stop_secs)
+        elif isinstance(frame, VADUserStartedSpeakingFrame):
+            note_speech_onset(state, frame.timestamp - frame.start_secs)
+        elif isinstance(frame, UserStoppedSpeakingFrame):
+            # A turn strategy can end the user's turn after a service using its
+            # own VAD has started replying; that stop is not the next reply's
+            # start. Local VAD, when present, is the better measure.
+            if state.reply is None and state.speech_end is None:
+                note_speech_end(service, state, time.time())
+            else:
+                reply = state.reply
+                onset = state.speech_onset
+                if reply is not None and onset is not None and int(onset * 1e9) < reply.start_ns:
+                    # The onset was of the speech this stop ends, not a barge-in
+                    # on the reply, so the next onset must replace it.
+                    state.speech_onset = None
+                discard_held(state)
+        elif isinstance(frame, UserStartedSpeakingFrame):
+            note_speech_onset(state, time.time())
+        elif isinstance(frame, ProposedUserStartedSpeakingFrame):
+            note_speech_onset(state, time.time())
+        elif isinstance(frame, LLMTextFrame):
+            piece = (frame.text, frame.includes_inter_frame_spaces)
+            if state.reply is not None:
+                state.reply.llm_text.append(piece)
+            else:
+                state.held_text.append(piece)
+        elif isinstance(frame, TTSTextFrame):
+            piece = (frame.text, frame.includes_inter_frame_spaces)
+            if state.reply is not None:
+                state.reply.tts_text.append(piece)
+            else:
+                state.held_tts_text.append(piece)
+        elif isinstance(frame, TTSAudioRawFrame):
+            if state.reply is not None:
+                state.reply.had_audio = True
+        elif isinstance(frame, MetricsFrame):
+            for data in frame.data:
+                if isinstance(data, TTFBMetricsData) and data.processor == service.name:
+                    if state.reply is not None:
+                        if state.reply.ttfb is None:
+                            state.reply.ttfb = data.value
+                    elif state.held_ttfb is None:
+                        state.held_ttfb = data.value
+                    break
+        elif isinstance(
+            frame, (FunctionCallInProgressFrame, FunctionCallResultFrame, FunctionCallCancelFrame)
+        ):
+            if isinstance(frame, FunctionCallInProgressFrame) and state.reply is None:
+                # A function call is model output, so a reply is under way even
+                # when no Start frame announced it: OpenAI Realtime pushes none
+                # for a response that only calls tools.
+                open_reply(service, state)
+            handle_tool_frame(service, state, frame)
+        elif isinstance(frame, (EndFrame, CancelFrame)):
+            close_all(service, state)
+
+    original_push_frame = cls.push_frame
+
+    @functools.wraps(original_push_frame)
+    async def patched_push_frame(self, frame, direction=FrameDirection.DOWNSTREAM):
+        await original_push_frame(self, frame, direction)
+        if not getattr(self, "_tracing_enabled", False):
+            return
+        try:
+            handle_frame(self, get_state(self), frame, direction)
+        except Exception as e:
+            logging.warning(f"Error in realtime LLM tracing: {e}")
+
+    original_start_llm_usage_metrics = cls.start_llm_usage_metrics
+
+    @functools.wraps(original_start_llm_usage_metrics)
+    async def patched_start_llm_usage_metrics(self, tokens):
+        await original_start_llm_usage_metrics(self, tokens)
+        if not getattr(self, "_tracing_enabled", False):
+            return
+        try:
+            state = get_state(self)
+            target = state.reply or state.pending
+            if target is None:
+                return
+            target.usage = _sum_token_usage(target.usage, tokens)
+            if target is state.pending:
+                export_if_complete(self, state)
+        except Exception as e:
+            logging.warning(f"Error in realtime LLM usage tracing: {e}")
+
+    original_cleanup = cls.cleanup
+
+    @functools.wraps(original_cleanup)
+    async def patched_cleanup(self):
+        await original_cleanup(self)
+        if not getattr(self, "_tracing_enabled", False):
+            return
+        try:
+            close_all(self, get_state(self))
+        except Exception as e:
+            logging.warning(f"Error in realtime LLM cleanup tracing: {e}")
+
+    cls.push_frame = patched_push_frame  # type: ignore[method-assign]
+    cls.start_llm_usage_metrics = patched_start_llm_usage_metrics  # type: ignore[method-assign]
+    cls.cleanup = patched_cleanup  # type: ignore[method-assign]
+    cls.__realtime_llm_tracing_wrapped__ = True  # type: ignore[attr-defined]
+    return cls

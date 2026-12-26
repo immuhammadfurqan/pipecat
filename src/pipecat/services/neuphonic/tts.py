@@ -20,22 +20,21 @@ from typing import Any
 import aiohttp
 from loguru import logger
 from pydantic import BaseModel
-from websockets.asyncio.client import connect as websocket_connect
 from websockets.protocol import State
 
 from pipecat.frames.frames import (
-    CancelFrame,
-    EndFrame,
     ErrorFrame,
     Frame,
-    StartFrame,
     TTSAudioRawFrame,
     TTSStoppedFrame,
 )
-from pipecat.services.settings import NOT_GIVEN, TTSSettings, _NotGiven
+from pipecat.processors.frame_processor import FrameProcessorSetup
+from pipecat.services.settings import TTSSettings
 from pipecat.services.tts_service import InterruptibleTTSService, TextAggregationMode, TTSService
 from pipecat.transcriptions.language import Language, resolve_language
+from pipecat.utils.deprecation import deprecated
 from pipecat.utils.tracing.service_decorators import traced_tts
+from pipecat.utils.types import NOT_GIVEN, NotGiven
 
 
 def language_to_neuphonic_lang_code(language: Language) -> str:
@@ -59,7 +58,7 @@ def language_to_neuphonic_lang_code(language: Language) -> str:
         Language.FR: "fr",
         Language.PT: "pt",
         Language.RU: "ru",
-        Language.HI: "HI",
+        Language.HI: "hi",
         Language.ZH: "zh",
     }
 
@@ -72,9 +71,16 @@ class NeuphonicTTSSettings(TTSSettings):
 
     Parameters:
         speed: Speech speed multiplier. Defaults to 1.0.
+        temperature: Randomness introduced into the synthesis, from 0.0 to 1.0.
+            Left to Neuphonic's own default when unset.
+        ipa_key: Regional variant whose sounds ``<phoneme:...>`` tags in the text are
+            read with, either ``es-castilian`` or ``pt-br``. Left to Neuphonic's own
+            default when unset.
     """
 
-    speed: float | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    speed: float | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    temperature: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    ipa_key: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
 
 class NeuphonicTTSService(InterruptibleTTSService):
@@ -88,11 +94,16 @@ class NeuphonicTTSService(InterruptibleTTSService):
     Settings = NeuphonicTTSSettings
     _settings: Settings
 
+    @deprecated(
+        "`NeuphonicTTSService.InputParams` is deprecated since 0.0.105 and will be removed in "
+        "2.0.0. Use `NeuphonicTTSService.Settings` instead."
+    )
     class InputParams(BaseModel):
         """Input parameters for Neuphonic TTS configuration.
 
         .. deprecated:: 0.0.105
             Use ``settings=NeuphonicTTSService.Settings(...)`` instead.
+            Will be removed in 2.0.0.
 
         Parameters:
             language: Language for synthesis. Defaults to English.
@@ -108,7 +119,7 @@ class NeuphonicTTSService(InterruptibleTTSService):
         api_key: str,
         voice_id: str | None = None,
         url: str = "wss://api.neuphonic.com",
-        sample_rate: int | None = 22050,
+        sample_rate: int | None = None,
         encoding: str = "pcm_linear",
         params: InputParams | None = None,
         settings: Settings | None = None,
@@ -124,14 +135,17 @@ class NeuphonicTTSService(InterruptibleTTSService):
 
                 .. deprecated:: 0.0.105
                     Use ``settings=NeuphonicTTSService.Settings(voice=...)`` instead.
+                    Will be removed in 2.0.0.
 
             url: WebSocket URL for the Neuphonic API.
-            sample_rate: Audio sample rate in Hz. Defaults to 22050.
+            sample_rate: Audio sample rate in Hz. Neuphonic offers 8000, 16000,
+                22050 and 24000. Defaults to the pipeline's output sample rate.
             encoding: Audio encoding format. Defaults to "pcm_linear".
             params: Additional input parameters for TTS configuration.
 
                 .. deprecated:: 0.0.105
                     Use ``settings=NeuphonicTTSService.Settings(...)`` instead.
+                    Will be removed in 2.0.0.
 
             settings: Runtime-updatable settings. When provided alongside deprecated
                 parameters, ``settings`` values take precedence.
@@ -139,6 +153,7 @@ class NeuphonicTTSService(InterruptibleTTSService):
 
                 .. deprecated:: 0.0.104
                     Use ``text_aggregation_mode`` instead.
+                    Will be removed in 2.0.0.
 
             text_aggregation_mode: How to aggregate text before synthesis.
             **kwargs: Additional arguments passed to parent InterruptibleTTSService.
@@ -149,6 +164,8 @@ class NeuphonicTTSService(InterruptibleTTSService):
             voice=None,
             language=Language.EN,
             speed=1.0,
+            temperature=None,
+            ipa_key=None,
         )
 
         # 2. Apply direct init arg overrides (deprecated)
@@ -183,9 +200,7 @@ class NeuphonicTTSService(InterruptibleTTSService):
         self._api_key = api_key
         self._url = url
         self._receive_task = None
-        self._keepalive_task = None
         self._encoding = encoding
-        self._sampling_rate = sample_rate
 
     def can_generate_metrics(self) -> bool:
         """Check if this service can generate processing metrics.
@@ -215,32 +230,14 @@ class NeuphonicTTSService(InterruptibleTTSService):
             logger.info(f"Switching TTS to settings: [{self._settings}]")
         return changed
 
-    async def start(self, frame: StartFrame):
-        """Start the Neuphonic TTS service.
+    async def setup(self, setup: FrameProcessorSetup):
+        """Set up the service and connect.
 
         Args:
-            frame: The start frame containing initialization parameters.
+            setup: Configuration object containing setup parameters.
         """
-        await super().start(frame)
+        await super().setup(setup)
         await self._connect()
-
-    async def stop(self, frame: EndFrame):
-        """Stop the Neuphonic TTS service.
-
-        Args:
-            frame: The end frame.
-        """
-        await super().stop(frame)
-        await self._disconnect()
-
-    async def cancel(self, frame: CancelFrame):
-        """Cancel the Neuphonic TTS service.
-
-        Args:
-            frame: The cancel frame.
-        """
-        await super().cancel(frame)
-        await self._disconnect()
 
     async def flush_audio(self, context_id: str | None = None):
         """Flush any pending audio synthesis by sending stop command."""
@@ -254,11 +251,11 @@ class NeuphonicTTSService(InterruptibleTTSService):
 
         await self._connect_websocket()
 
-        if self._websocket and not self._receive_task:
-            self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
+        if self._websocket:
+            self._start_receive_task()
 
-        if self._websocket and not self._keepalive_task:
-            self._keepalive_task = self.create_task(self._keepalive_task_handler())
+        if self._websocket:
+            self._create_keepalive_task(interval=10)
 
     async def _disconnect(self):
         """Disconnect from Neuphonic WebSocket and clean up tasks."""
@@ -268,9 +265,7 @@ class NeuphonicTTSService(InterruptibleTTSService):
             await self.cancel_task(self._receive_task)
             self._receive_task = None
 
-        if self._keepalive_task:
-            await self.cancel_task(self._keepalive_task)
-            self._keepalive_task = None
+        await self._cancel_keepalive_task()
 
         await self._disconnect_websocket()
 
@@ -285,9 +280,11 @@ class NeuphonicTTSService(InterruptibleTTSService):
             tts_config = {
                 "lang_code": self._settings.language,
                 "speed": self._settings.speed,
+                "temperature": self._settings.temperature,
                 "encoding": self._encoding,
-                "sampling_rate": self._sampling_rate,
+                "sampling_rate": self.sample_rate,
                 "voice_id": self._settings.voice,
+                "ipa_key": self._settings.ipa_key,
             }
 
             query_params = []
@@ -301,7 +298,7 @@ class NeuphonicTTSService(InterruptibleTTSService):
 
             headers = {"x-api-key": self._api_key}
 
-            self._websocket = await websocket_connect(url, additional_headers=headers)
+            self._websocket = await self._websocket_connect(url, additional_headers=headers)
 
             await self._call_event_handler("on_connected")
         except Exception as e:
@@ -344,19 +341,10 @@ class NeuphonicTTSService(InterruptibleTTSService):
                     )
                     await self.append_to_audio_context(context_id, frame)
 
-    async def _keepalive_task_handler(self):
-        """Handle keepalive messages to maintain WebSocket connection."""
-        KEEPALIVE_SLEEP = 10
-        while True:
-            await asyncio.sleep(KEEPALIVE_SLEEP)
-            await self._send_keepalive()
-
     async def _send_keepalive(self):
-        """Send keepalive message to maintain connection."""
+        """Send empty text to keep the connection open through silences."""
         if self._websocket:
-            # Send empty text for keepalive
-            msg = {"text": ""}
-            await self._websocket.send(json.dumps(msg))
+            await self._websocket.send(json.dumps({"text": ""}))
 
     async def _send_text(self, text: str):
         """Send text to Neuphonic WebSocket for synthesis."""
@@ -376,12 +364,7 @@ class NeuphonicTTSService(InterruptibleTTSService):
         Yields:
             Frame: Audio frames containing the synthesized speech.
         """
-        logger.debug(f"Generating TTS: [{text}]")
-
         try:
-            if not self._websocket or self._websocket.state is State.CLOSED:
-                await self._connect()
-
             try:
                 await self._send_text(text)
                 await self.start_tts_usage_metrics(text)
@@ -407,11 +390,16 @@ class NeuphonicHttpTTSService(TTSService):
     Settings = NeuphonicTTSSettings
     _settings: Settings
 
+    @deprecated(
+        "`NeuphonicHttpTTSService.InputParams` is deprecated since 0.0.105 and will be removed in "
+        "2.0.0. Use `NeuphonicHttpTTSService.Settings` instead."
+    )
     class InputParams(BaseModel):
         """Input parameters for Neuphonic HTTP TTS configuration.
 
         .. deprecated:: 0.0.105
             Use ``settings=NeuphonicHttpTTSService.Settings(...)`` instead.
+            Will be removed in 2.0.0.
 
         Parameters:
             language: Language for synthesis. Defaults to English.
@@ -428,7 +416,7 @@ class NeuphonicHttpTTSService(TTSService):
         voice_id: str | None = None,
         aiohttp_session: aiohttp.ClientSession,
         url: str = "https://api.neuphonic.com",
-        sample_rate: int | None = 22050,
+        sample_rate: int | None = None,
         encoding: str | None = "pcm_linear",
         params: InputParams | None = None,
         settings: Settings | None = None,
@@ -442,15 +430,18 @@ class NeuphonicHttpTTSService(TTSService):
 
                 .. deprecated:: 0.0.105
                     Use ``settings=NeuphonicHttpTTSService.Settings(voice=...)`` instead.
+                    Will be removed in 2.0.0.
 
             aiohttp_session: Shared aiohttp session for HTTP requests.
             url: Base URL for the Neuphonic HTTP API.
-            sample_rate: Audio sample rate in Hz. Defaults to 22050.
+            sample_rate: Audio sample rate in Hz. Neuphonic offers 8000, 16000,
+                22050 and 24000. Defaults to the pipeline's output sample rate.
             encoding: Audio encoding format. Defaults to "pcm_linear".
             params: Additional input parameters for TTS configuration.
 
                 .. deprecated:: 0.0.105
                     Use ``settings=NeuphonicHttpTTSService.Settings(...)`` instead.
+                    Will be removed in 2.0.0.
 
             settings: Runtime-updatable settings. When provided alongside deprecated
                 parameters, ``settings`` values take precedence.
@@ -462,6 +453,8 @@ class NeuphonicHttpTTSService(TTSService):
             voice=None,
             language=Language.EN,
             speed=1.0,
+            temperature=None,
+            ipa_key=None,
         )
 
         # 2. Apply direct init arg overrides (deprecated)
@@ -513,14 +506,6 @@ class NeuphonicHttpTTSService(TTSService):
             The Neuphonic-specific language code, or None if not supported.
         """
         return language_to_neuphonic_lang_code(language)
-
-    async def start(self, frame: StartFrame):
-        """Start the Neuphonic HTTP TTS service.
-
-        Args:
-            frame: The start frame containing initialization parameters.
-        """
-        await super().start(frame)
 
     async def flush_audio(self, context_id: str | None = None):
         """Flush any pending audio synthesis.
@@ -575,8 +560,6 @@ class NeuphonicHttpTTSService(TTSService):
         Yields:
             Frame: Audio frames containing the synthesized speech and status information.
         """
-        logger.debug(f"Generating TTS: [{text}]")
-
         url = f"{self._base_url}/sse/speak/{self._settings.language}"
 
         headers = {
@@ -594,6 +577,12 @@ class NeuphonicHttpTTSService(TTSService):
 
         if self._settings.voice:
             payload["voice_id"] = self._settings.voice
+
+        if self._settings.temperature is not None:
+            payload["temperature"] = self._settings.temperature
+
+        if self._settings.ipa_key is not None:
+            payload["ipa_key"] = self._settings.ipa_key
 
         try:
             async with self._session.post(url, json=payload, headers=headers) as response:

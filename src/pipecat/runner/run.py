@@ -56,14 +56,17 @@ Multiple transport example::
 Supported transports:
 
 - Daily - Creates rooms and tokens, runs bot as participant
+- LiveKit - Mints room tokens, runs bot as participant
+- MOQ - Media over QUIC, connects to a MOQ relay for pub/sub streaming
+- Telephony - Handles webhook and WebSocket connections for Twilio, Telnyx, Plivo, Exotel,
+  and Amazon Connect (WebSocket only; set AMAZON_CONNECT_A2A_API_KEY)
 - WebRTC - Provides local WebRTC interface with prebuilt UI
-- Telephony - Handles webhook and WebSocket connections for Twilio, Telnyx, Plivo, Exotel
 
 The ``/start`` endpoint accepts::
 
     {
-        "transport": "webrtc",        // "webrtc" | "daily" | "twilio" | "telnyx" |
-                                      // "plivo" | "exotel" — default: "webrtc"
+        "transport": "webrtc",        // "webrtc" | "daily" | "livekit" | "twilio" |
+                                      // "telnyx" | "plivo" | "exotel" | "sip" — default: "webrtc"
 
         // WebRTC-specific
         "enableDefaultIceServers": false,
@@ -79,52 +82,90 @@ The ``/start`` endpoint accepts::
 To run locally:
 
 - All transports (default): ``python bot.py``
-- WebRTC only: ``python bot.py -t webrtc``
-- ESP32: ``python bot.py -t webrtc --esp32 --host 192.168.1.100``
 - Daily only: ``python bot.py -t daily``
 - Daily (direct, testing only): ``python bot.py -d``
-- Telephony: ``python bot.py -t twilio -x your_username.ngrok.io``
+- ESP32: ``python bot.py -t webrtc --esp32 --host 192.168.1.100``
+- WebRTC with custom STUN/TURN: ``python bot.py -t webrtc --ice-servers
+  stun:stun.l.google.com:19302 '{"urls": "turn:turn.example.com:3478", "username":
+  "user", "credential": "pass"}'`` (or set ``PIPECAT_ICE_SERVERS``)
 - Exotel: ``python bot.py -t exotel`` (no proxy needed, but ngrok connection to HTTP 7860 is required)
+- LiveKit only: ``python bot.py -t livekit``
+- MOQ (bot is the server, local dev): ``python bot.py -t moq`` (serve mode and
+  ``--moq-tls-generate localhost`` are the defaults)
+- MOQ (bot and browser both dial a relay): ``python bot.py -t moq --moq-connect
+  https://cdn.moq.dev/anon``
+- Phone, with the Pipecat Prebuilt app: ``python bot.py --host 0.0.0.0``, then scan the
+  QR code the runner prints
+- SIP (server: ``/start`` with transport ``sip`` and the Daily SIP-trunk webhook at
+  ``/daily-sip-trunk-webhook``): ``python bot.py -t sip``
+- SIP (direct, one bot registers at once, no server): ``python bot.py -t sip -d``
+- Telephony: ``python bot.py -t twilio -x your_username.ngrok.io``
+- WebRTC only: ``python bot.py -t webrtc``
 - WhatsApp: ``python bot.py --whatsapp``
 """
 
 import argparse
 import asyncio
 import base64
+import codecs
 import hashlib
 import hmac
 import importlib.util
+import io
 import json
 import mimetypes
 import os
 import secrets
+import socket
 import sys
 import time
+import unicodedata
 import uuid
 from contextlib import asynccontextmanager
 from http import HTTPMethod
 from pathlib import Path
 from typing import Any, TypedDict
+from urllib.parse import urlencode
 
 import aiohttp
+import yaml
 from fastapi.responses import FileResponse, Response
 from loguru import logger
 
+from pipecat.runner.moq import (
+    DEFAULT_MOQ_BOT_ID,
+    DEFAULT_MOQ_CLIENT_ID,
+    DEFAULT_MOQ_SERVE_BIND,
+    _build_moq_client_config,
+    _new_session_namespace,
+    _validate_moq_args,
+)
 from pipecat.runner.types import (
     DailyRunnerArguments,
-    EvalRunnerArguments,
+    LiveKitRunnerArguments,
+    MOQRunnerArguments,
     RunnerArguments,
     SmallWebRTCRunnerArguments,
     VonageRunnerArguments,
     WebSocketRunnerArguments,
 )
 from pipecat.runner.vonage import configure as configure_vonage
+from pipecat.utils.file_storage import FileStorage, LocalFileStorage
 from pipecat.utils.security.allowed_origins import is_origin_allowed
 
 try:
     import uvicorn
     from dotenv import load_dotenv
-    from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request, WebSocket
+    from fastapi import (
+        BackgroundTasks,
+        FastAPI,
+        File,
+        Header,
+        HTTPException,
+        Request,
+        UploadFile,
+        WebSocket,
+    )
     from fastapi.encoders import jsonable_encoder
     from fastapi.exceptions import RequestValidationError
     from fastapi.middleware.cors import CORSMiddleware
@@ -140,24 +181,31 @@ except ImportError as e:
 load_dotenv(override=True)
 os.environ["ENV"] = "local"
 
-TELEPHONY_TRANSPORTS = ["twilio", "telnyx", "plivo", "exotel"]
+TELEPHONY_TRANSPORTS = ["twilio", "telnyx", "plivo", "exotel", "amazon_connect"]
 TRANSPORT_ROUTE_DEPENDENCIES = {
     "daily": ("daily",),
+    "livekit": ("livekit.api",),
     "webrtc": ("aiortc",),
     "telephony": ("fastapi", "websockets"),
     "websocket": ("fastapi", "websockets"),
+    "moq": ("moq", "cryptography"),
+    "sip": ("baresip",),
 }
 TRANSPORT_INSTALL_HINTS = {
     "daily": "install pipecat-ai[daily]",
+    "livekit": "install pipecat-ai[livekit]",
     "webrtc": "install pipecat-ai[webrtc]",
     "telephony": "install pipecat-ai[websocket]",
     "websocket": "install pipecat-ai[websocket]",
+    "moq": "install pipecat-ai[moq]",
+    "sip": "install pipecat-ai[sip]",
 }
 
 # Mirror Pipecat Cloud's 4-hour max session limit so dev rooms get cleaned up.
 PIPECAT_ROOM_EXP_HOURS = 4.0
 
 RUNNER_DOWNLOADS_FOLDER: str | None = None
+RUNNER_FILE_STORAGE: FileStorage | None = None
 RUNNER_HOST: str = "localhost"
 RUNNER_PORT: int = 7860
 
@@ -180,6 +228,51 @@ Import this to add custom routes from other packages before calling
     if __name__ == "__main__":
         main()
 """
+
+# Bot sessions started from a request handler outlive the response, and the event
+# loop only holds a weak reference to a task, so one that nothing else references
+# can be collected while it is still running.
+_bot_sessions: set[asyncio.Task] = set()
+
+
+def _start_bot_session(coro) -> asyncio.Task:
+    """Run a bot in the background, holding a reference until it finishes."""
+    task = asyncio.create_task(coro)
+    _bot_sessions.add(task)
+    task.add_done_callback(_bot_sessions.discard)
+    return task
+
+
+# Upload URLs saved through the session-scoped upload route, per session, so a
+# session's files can be removed when it ends.
+_SESSION_UPLOAD_URLS: dict[str, list[str]] = {}
+
+
+async def _delete_session_uploads(session_id: str):
+    """Best-effort deletion of the files uploaded through a session's upload route."""
+    file_urls = _SESSION_UPLOAD_URLS.pop(session_id, None)
+    if not file_urls or RUNNER_FILE_STORAGE is None:
+        return
+    for file_url in file_urls:
+        try:
+            await RUNNER_FILE_STORAGE.delete(file_url)
+        except Exception as e:
+            logger.warning(f"Failed to delete session upload {file_url}: {e}")
+
+
+async def _run_bot_session(coro, session_id: str, active_sessions: dict[str, Any] | None):
+    """Run a bot session, releasing its session resources when it ends.
+
+    Removes the session from `active_sessions` — closing the
+    ``/sessions/{session_id}/...`` routes for it — and deletes any files
+    uploaded through the session's upload route.
+    """
+    try:
+        await coro
+    finally:
+        if active_sessions is not None:
+            active_sessions.pop(session_id, None)
+        await _delete_session_uploads(session_id)
 
 
 def _is_module_available(module: str) -> bool:
@@ -228,9 +321,68 @@ def _runner_url(args: argparse.Namespace) -> str:
     return f"http://{args.host}:{args.port}"
 
 
+def _lan_address(host: str) -> str | None:
+    """Return the address a phone on the same network reaches the runner at.
+
+    Args:
+        host: The address the runner listens on.
+
+    Returns:
+        ``host`` itself for a specific address, this machine's LAN address
+        when listening on all interfaces, or ``None`` for a loopback address
+        or when no LAN address is found.
+    """
+    if host == "localhost" or host == "::1" or host.startswith("127."):
+        return None
+    if host not in ("0.0.0.0", "::"):
+        return host
+    # Connecting a UDP socket sends nothing; it only picks the outgoing interface.
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("10.255.255.255", 1))
+            address = s.getsockname()[0]
+    except OSError:
+        return None
+    return None if address.startswith("127.") else address
+
+
+def _mobile_link(args: argparse.Namespace) -> str | None:
+    """Return the link that opens Pipecat Prebuilt, the mobile app, on this bot.
+
+    Args:
+        args: Parsed runner arguments.
+
+    Returns:
+        A ``pipecat://connect`` link, or ``None`` when a phone can't reach the
+        runner. The link names no transport: the app asks ``/status`` which
+        ones the runner supports.
+    """
+    address = _lan_address(args.host)
+    if address is None:
+        return None
+    if ":" in address:
+        address = f"[{address}]"
+    query = {"url": f"http://{address}:{args.port}"}
+    return f"pipecat://connect?{urlencode(query, safe=':/')}"
+
+
+def _print_mobile_qr(args: argparse.Namespace):
+    """Print the mobile link, and a QR code of it for the phone's camera."""
+    link = _mobile_link(args)
+    if link is None:
+        return
+    print(f"   → Mobile: {link}")
+    try:
+        import segno
+    except ModuleNotFoundError:
+        return
+    print()
+    segno.make(link).terminal(out=sys.stdout, compact=True, border=2)
+
+
 def _transport_status_lists() -> tuple[list[str], list[str]]:
     """Return enabled and disabled transport labels for the startup banner."""
-    transports = ["daily", "webrtc", "telephony", "websocket"]
+    transports = ["daily", "livekit", "webrtc", "telephony", "websocket", "moq", "sip"]
     enabled = []
     disabled = []
 
@@ -324,6 +476,69 @@ def _print_security_status(args: argparse.Namespace):
         print("   → Allowed origins: all (no restriction)")
 
 
+def _style_banner_line(text: str) -> str:
+    """Apply the development-runner banner's style (dim cyan) to one line.
+
+    Returns the text unchanged when stdout is not a TTY (e.g. redirected or
+    captured) or ``NO_COLOR`` is set, so escape codes never leak into logs.
+    """
+    if sys.stdout.isatty() and not os.environ.get("NO_COLOR"):
+        return f"\033[2;36m{text}\033[0m"  # dim + cyan
+    return text
+
+
+def _display_width(text: str) -> int:
+    """Return the number of terminal columns ``text`` occupies.
+
+    Counts East-Asian wide/fullwidth characters (including emoji) as two
+    columns, and combining marks and variation selectors as zero, so bordered
+    lines align regardless of how a terminal sizes wide glyphs.
+    """
+    width = 0
+    for ch in text:
+        # Combining marks and variation selectors (VS1-VS16) add no width.
+        if unicodedata.combining(ch) or 0xFE00 <= ord(ch) <= 0xFE0F:
+            continue
+        width += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return width
+
+
+def _ensure_utf8_output():
+    """Switch stdout and stderr to UTF-8 if they use another encoding.
+
+    The runner prints box drawing characters and emoji. On Windows, a stream
+    redirected to a file or pipe uses the ANSI code page (e.g. cp1252), which
+    can't encode them, so printing would raise ``UnicodeEncodeError``. Both
+    streams switch so that output redirected to one file shares one encoding.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        if not isinstance(stream, io.TextIOWrapper):
+            continue
+        if codecs.lookup(stream.encoding).name != "utf-8":
+            stream.reconfigure(encoding="utf-8", errors=stream.errors)
+
+
+def _print_dev_runner_banner():
+    """Print a bordered banner identifying this as the development runner.
+
+    Names the runner and links to the deployment docs. Rendered dim so it
+    doesn't compete with the connection details that follow.
+    """
+    lines = [
+        "ᓚᘏᗢ PIPECAT DEVELOPMENT RUNNER",
+        "",
+        "Learn about running bots locally and in production:",
+        "https://docs.pipecat.ai/pipecat/deployment/overview",
+    ]
+    width = max(_display_width(line) for line in lines)
+    print()
+    print(_style_banner_line("╭" + "─" * (width + 2) + "╮"))
+    for line in lines:
+        padding = " " * (width - _display_width(line))
+        print(_style_banner_line(f"│ {line}{padding} │"))
+    print(_style_banner_line("╰" + "─" * (width + 2) + "╯"))
+
+
 def _print_startup_message(args: argparse.Namespace):
     """Print connection information for the development runner."""
     print()
@@ -335,6 +550,8 @@ def _print_startup_message(args: argparse.Namespace):
         if disabled:
             print(f"   → Disabled transports: {_format_transport_status(disabled)}")
         _print_security_status(args)
+        if "webrtc" in enabled or "daily" in enabled:
+            _print_mobile_qr(args)
     elif args.transport == "webrtc":
         if args.esp32:
             print("🚀 Bot ready! (ESP32 mode)")
@@ -344,6 +561,8 @@ def _print_startup_message(args: argparse.Namespace):
             print("🚀 Bot ready! (WebRTC)")
         if _transport_routes_enabled("webrtc"):
             print(f"   → Open: {_runner_url(args)}")
+            if not args.esp32 and not args.whatsapp:
+                _print_mobile_qr(args)
         else:
             print(f"   → WebRTC disabled ({TRANSPORT_INSTALL_HINTS['webrtc']})")
     elif args.transport == "daily":
@@ -358,8 +577,26 @@ def _print_startup_message(args: argparse.Namespace):
                     f"http://{args.host}:{args.port}/daily-dialin-webhook"
                 )
                 print("   → Configure this URL in your Daily phone number settings")
+            _print_mobile_qr(args)
+    elif args.transport == "sip":
+        print("🚀 Bot ready! (SIP)")
+        if not _transport_routes_enabled("sip"):
+            print(f"   → SIP disabled ({TRANSPORT_INSTALL_HINTS['sip']})")
+        else:
+            print(f"   → Start a session: POST http://{args.host}:{args.port}/start")
+            print(
+                f"   → Daily SIP-trunk webhook: "
+                f"http://{args.host}:{args.port}/daily-sip-trunk-webhook"
+            )
+            print("   → Point the trunk's notification webhook_url at it (through a tunnel)")
+    elif args.transport == "livekit":
+        print("🚀 Bot ready! (LiveKit)")
+        if not _transport_routes_enabled("livekit"):
+            print(f"   → LiveKit disabled ({TRANSPORT_INSTALL_HINTS['livekit']})")
+        else:
+            print(f"   → Open: {_runner_url(args)}")
     elif args.transport in TELEPHONY_TRANSPORTS:
-        print(f"🚀 Bot ready! ({args.transport.capitalize()})")
+        print(f"🚀 Bot ready! ({args.transport.replace('_', ' ').title()})")
         if not _transport_routes_enabled(args.transport):
             print(f"   → Telephony disabled ({TRANSPORT_INSTALL_HINTS['telephony']})")
         else:
@@ -380,6 +617,17 @@ def _print_startup_message(args: argparse.Namespace):
     elif args.transport == "vonage":
         print()
         print("🚀 Bot ready!")
+    elif args.transport == "moq":
+        print("🚀 Bot ready! (MoQ)")
+        if not _transport_routes_enabled("moq"):
+            print(f"   → MoQ disabled ({TRANSPORT_INSTALL_HINTS['moq']})")
+        else:
+            print(f"   → Open: {_runner_url(args)}")
+            if args.moq_serve:
+                print(f"   → MoQ server: bot serving on {args.moq_bind} (no separate relay needed)")
+            else:
+                print(f"   → Relay: {args.moq_host}:{args.moq_port}{args.moq_path}")
+            print(f"   → Namespace: {args.moq_namespace or 'random per session'}")
     print()
 
 
@@ -427,12 +675,29 @@ def _get_bot_module():
     )
 
 
+def _runner_body(args: argparse.Namespace) -> Any:
+    """The ``--runner-body`` file's contents, or ``None`` when none was given.
+
+    A WebSocket session has no ``/start`` request to carry a body, so a bot that
+    needs session data (e.g. a vision bot's image path, under an eval) reads it
+    from this file instead.
+    """
+    if not args.runner_body:
+        return None
+    return yaml.safe_load(Path(args.runner_body).read_text(encoding="utf-8"))
+
+
 async def _run_telephony_bot(websocket: WebSocket, args: argparse.Namespace):
-    """Run a bot for telephony transports."""
+    """Run a bot for telephony transports, or for an eval harness."""
     bot_module = _get_bot_module()
 
     # Just pass the WebSocket - let the bot handle parsing
-    runner_args = WebSocketRunnerArguments(websocket=websocket, session_id=str(uuid.uuid4()))
+    runner_args = WebSocketRunnerArguments(
+        websocket=websocket,
+        session_id=str(uuid.uuid4()),
+        body=_runner_body(args),
+        file_storage=RUNNER_FILE_STORAGE,
+    )
     runner_args.cli_args = args
 
     await bot_module.bot(runner_args)
@@ -443,9 +708,11 @@ async def _run_websocket_bot(websocket: WebSocket, args: argparse.Namespace):
     bot_module = _get_bot_module()
 
     runner_args = WebSocketRunnerArguments(
+        file_storage=RUNNER_FILE_STORAGE,
         websocket=websocket,
         transport_type="websocket",
         session_id=str(uuid.uuid4()),
+        body=_runner_body(args),
     )
     runner_args.cli_args = args
 
@@ -527,14 +794,32 @@ def _configure_server_app(args: argparse.Namespace):
     ws_used_tokens: set[str] = set()
 
     _setup_frontend_routes(app)
+    # Registered before the WebRTC routes so POST /sessions/{session_id}/files
+    # wins over the catch-all /sessions/{session_id}/{path:path} proxy (routes
+    # match in registration order).
+    _setup_file_uploads_routes(app, active_sessions)
     _setup_webrtc_routes(app, args, active_sessions)
     _setup_daily_routes(app, args)
+    _setup_sip_routes(app, args)
     _setup_telephony_routes(app, args, ws_used_tokens)
     _setup_websocket_routes(app, args, ws_used_tokens)
     _setup_unified_start_route(app, args, active_sessions)
 
     if args.whatsapp:
         _setup_whatsapp_routes(app, args)
+
+
+def _advertised_file_upload_url(session_id: str | None = None) -> str | None:
+    """Determine the uploads route a /start response should advertise.
+
+    The uploads route a /start response should advertise, or None when
+    uploads are disabled. Returned as a path relative to the /start endpoint
+    so clients resolve it against whatever public origin they reached the
+    runner on — the runner can't know its public hostname behind a proxy.
+    """
+    if RUNNER_FILE_STORAGE is None:
+        return None
+    return f"/sessions/{session_id}/files" if session_id else "/files"
 
 
 def _setup_unified_start_route(
@@ -547,27 +832,47 @@ def _setup_unified_start_route(
     When ``-t`` was passed on the command line, requests for any other transport
     are rejected with HTTP 400.
     """
-    ALL_TRANSPORTS = ["webrtc", "daily", *TELEPHONY_TRANSPORTS, "websocket"]
+    ALL_TRANSPORTS = [
+        "webrtc",
+        "daily",
+        "livekit",
+        *TELEPHONY_TRANSPORTS,
+        "websocket",
+        "moq",
+        "sip",
+    ]
 
     @app.get("/status")
     async def status():
         """Return the transports supported by this runner instance."""
         transports = [args.transport] if args.transport is not None else ALL_TRANSPORTS
+        transports = [t for t in transports if _transport_routes_enabled(t)]
         return {"status": "ready", "transports": transports}
 
     class IceServer(TypedDict, total=False):
         urls: str | list[str]
+        username: str
+        credential: str
 
     class IceConfig(TypedDict):
         iceServers: list[IceServer]
 
     class StartBotResult(TypedDict, total=False):
         sessionId: str
+        # Where to POST file uploads for this session, when uploads are
+        # enabled. A path relative to the /start endpoint's origin (or an
+        # absolute URL from backends that know theirs). Omitted when uploads
+        # are disabled.
+        fileUploadUrl: str
         iceConfig: IceConfig | None
         dailyRoom: str | None
         dailyToken: str | None
+        url: str | None
         wsUrl: str | None
         token: str | None
+        # MoQ-specific. Carries everything the browser needs to construct
+        # an `@pipecat-ai/moq-transport` instance.
+        moq: dict[str, Any] | None
 
     @app.post("/start")
     async def start_agent(request: Request):
@@ -576,8 +881,8 @@ def _setup_unified_start_route(
         Accepts::
 
             {
-                "transport": "webrtc",        // "webrtc" | "daily" | "twilio" | "telnyx" |
-                                              // "plivo" | "exotel" — default: "webrtc"
+                "transport": "webrtc",        // "webrtc" | "daily" | "livekit" | "twilio" |
+                                              // "telnyx" | "plivo" | "exotel" | "sip" — default: "webrtc"
 
                 // WebRTC-specific
                 "enableDefaultIceServers": false,
@@ -589,6 +894,21 @@ def _setup_unified_start_route(
                 "dailyMeetingTokenProperties": {...},
                 "body": {...}
             }
+
+        For WebRTC, ``iceConfig`` in the response carries the servers the runner
+        was started with (``--ice-servers`` or ``PIPECAT_ICE_SERVERS``). When the
+        runner has none, ``enableDefaultIceServers`` returns a public STUN server
+        instead.
+
+        When file uploads are enabled (``-u/--uploads-folder`` or a custom
+        storage backend), ``fileUploadUrl`` in the response carries the route
+        to POST uploads to, relative to this endpoint's origin — the
+        session-scoped route for flows that register their session, the flat
+        ``/files`` route otherwise. Omitted when uploads are disabled.
+
+        For SIP, the account comes from ``body.sip_client`` (what a Daily SIP
+        trunk sends per call), else the environment, else a provisioned Daily
+        SIP client; see :mod:`pipecat.runner.sip`. The bot registers at once.
         """
         try:
             request_data = await request.json()
@@ -631,7 +951,16 @@ def _setup_unified_start_route(
             result = StartBotResult(
                 sessionId=session_id,
             )
-            if request_data.get("enableDefaultIceServers"):
+            if upload_url := _advertised_file_upload_url(session_id):
+                result["fileUploadUrl"] = upload_url
+            # Servers configured on the runner are handed to the client too, so
+            # both peers negotiate against the same STUN and TURN servers. They
+            # take precedence over the Google STUN fallback.
+            if args.ice_servers:
+                result["iceConfig"] = IceConfig(
+                    iceServers=[IceServer(**server) for server in args.ice_servers]
+                )
+            elif request_data.get("enableDefaultIceServers"):
                 result["iceConfig"] = IceConfig(
                     iceServers=[IceServer(urls=["stun:stun.l.google.com:19302"])]
                 )
@@ -647,7 +976,7 @@ def _setup_unified_start_route(
 
             existing_room_url = os.getenv("DAILY_ROOM_URL")
             session_id = str(uuid.uuid4())
-            result: StartBotResult | None = None
+            result = StartBotResult(sessionId=session_id)
 
             if create_daily_room or existing_room_url:
                 from pipecat.runner.daily import configure
@@ -686,19 +1015,108 @@ def _setup_unified_start_route(
                         token_properties=token_properties,
                     )
                     runner_args = DailyRunnerArguments(
-                        room_url=room_url, token=token, body=body, session_id=session_id
+                        file_storage=RUNNER_FILE_STORAGE,
+                        room_url=room_url,
+                        token=token,
+                        body=body,
+                        session_id=session_id,
                     )
-                    result = StartBotResult(
-                        dailyRoom=room_url,
-                        dailyToken=token,
-                        sessionId=session_id,
-                    )
+                    result["dailyRoom"] = room_url
+                    result["dailyToken"] = token
             else:
-                runner_args = RunnerArguments(body=body, session_id=session_id)
+                runner_args = RunnerArguments(
+                    body=body, session_id=session_id, file_storage=RUNNER_FILE_STORAGE
+                )
+            if upload_url := _advertised_file_upload_url(session_id):
+                result["fileUploadUrl"] = upload_url
 
             runner_args.cli_args = args
-            asyncio.create_task(bot_module.bot(runner_args))
+
+            active_sessions[session_id] = body
+            _start_bot_session(
+                _run_bot_session(bot_module.bot(runner_args), session_id, active_sessions)
+            )
             return result
+
+        elif transport == "livekit":
+            from pipecat.runner.livekit import generate_session_tokens, livekit_credentials
+
+            livekit_url, api_key, api_secret = livekit_credentials()
+
+            body = request_data.get("body", {})
+            room_name = os.getenv("LIVEKIT_ROOM_NAME") or f"pipecat-{uuid.uuid4().hex[:8]}"
+            session_id = str(uuid.uuid4())
+            agent_token, user_token = generate_session_tokens(
+                room_name, session_id, api_key, api_secret
+            )
+
+            bot_module = _get_bot_module()
+            runner_args = LiveKitRunnerArguments(
+                file_storage=RUNNER_FILE_STORAGE,
+                room_name=room_name,
+                url=livekit_url,
+                token=agent_token,
+                body=body,
+                session_id=session_id,
+            )
+            runner_args.cli_args = args
+            active_sessions[session_id] = body
+            _start_bot_session(
+                _run_bot_session(bot_module.bot(runner_args), session_id, active_sessions)
+            )
+
+            result = StartBotResult(
+                url=livekit_url,
+                token=user_token,
+                sessionId=session_id,
+            )
+            if upload_url := _advertised_file_upload_url(session_id):
+                result["fileUploadUrl"] = upload_url
+            return result
+
+        elif transport == "sip":
+            # SIP: the body is what Pipecat Cloud would pass through to the bot; the account
+            # is resolved from it (or the environment, or by provisioning) and the bot
+            # registers at once and waits for its call.
+            from pipecat.runner.sip import cleanup, configure, sip_runner_arguments
+
+            body = request_data.get("body", {})
+            session_id = str(uuid.uuid4())
+            async with aiohttp.ClientSession() as session:
+                try:
+                    config = await configure(session, body=body)
+                except Exception as e:
+                    raise HTTPException(status_code=400, detail=f"SIP account: {e}")
+
+            async def _delete_provisioned_client():
+                if not config.provisioned:
+                    return
+                async with aiohttp.ClientSession() as cleanup_session:
+                    await cleanup(cleanup_session, config)
+
+            base = RunnerArguments(
+                body=body, session_id=session_id, file_storage=RUNNER_FILE_STORAGE
+            )
+            base.cli_args = args
+            try:
+                runner_args = sip_runner_arguments(config, base)
+            except ValueError as e:
+                await _delete_provisioned_client()
+                raise HTTPException(status_code=500, detail=str(e))
+
+            bot_module = _get_bot_module()
+            bot_coro = bot_module.bot(runner_args)
+
+            async def _bot_then_cleanup():
+                try:
+                    await bot_coro
+                    # The signals are uvicorn's, which shuts the server down on them.
+                    await _wait_for_sip_call_transfers(handle_signals=False)
+                finally:
+                    await _delete_provisioned_client()
+
+            _start_bot_session(_bot_then_cleanup())
+            return StartBotResult(sessionId=session_id)
 
         elif transport in TELEPHONY_TRANSPORTS:
             # Telephony: the bot starts when the provider connects to /ws.
@@ -714,11 +1132,74 @@ def _setup_unified_start_route(
             scheme = "wss" if args.host != "localhost" else "ws"
             session_id = str(uuid.uuid4())
             token = _generate_ws_token() if args.ws_auth == "token" else None
-            return StartBotResult(
+            result = StartBotResult(
                 wsUrl=f"{scheme}://{args.host}:{args.port}/ws-client",
                 sessionId=session_id,
                 token=token,
             )
+            # The flat route: this session_id is never registered — the bot
+            # mints its own at connect time — so the session-scoped uploads
+            # route would reject it.
+            if upload_url := _advertised_file_upload_url(None):
+                result["fileUploadUrl"] = upload_url
+            return result
+
+        elif transport == "moq":
+            # MoQ: spawn the bot and wait for it to finish MoQ bring-up
+            # before returning, so the browser's connection arrives at a
+            # server that is ready to accept it.
+            # Namespace precedence: the client's explicit request, then
+            # --moq-namespace, then a fresh random one. Only client mode
+            # reaches the last case (_validate_moq_args pins serve mode
+            # to a fixed default), and there it's what isolates this
+            # session on the shared relay.
+            namespace = (
+                request_data.get("namespace") or args.moq_namespace or _new_session_namespace()
+            )
+            body = request_data.get("body", {})
+            session_id = str(uuid.uuid4())
+            bot_module = _get_bot_module()
+
+            ready_event = asyncio.Event()
+            runner_args = MOQRunnerArguments(
+                file_storage=RUNNER_FILE_STORAGE,
+                host=args.moq_host,
+                port=args.moq_port,
+                path=args.moq_path,
+                namespace=namespace,
+                participant_id=args.moq_bot_id,
+                peer_id=args.moq_client_id,
+                verify_ssl=not args.moq_tls_insecure,
+                serve=args.moq_serve,
+                bind=args.moq_bind,
+                serve_tls_host=args.moq_tls_host,
+                serve_tls_cert=args.moq_tls_cert,
+                serve_tls_key=args.moq_tls_key,
+                body=body,
+                session_id=session_id,
+                ready_event=ready_event,
+            )
+            runner_args.cli_args = args
+
+            active_sessions[session_id] = body
+            _start_bot_session(
+                _run_bot_session(bot_module.bot(runner_args), session_id, active_sessions)
+            )
+            try:
+                await asyncio.wait_for(ready_event.wait(), timeout=15.0)
+            except TimeoutError:
+                raise HTTPException(
+                    status_code=504,
+                    detail="Bot did not become ready within 15s",
+                )
+
+            result = StartBotResult(
+                sessionId=session_id,
+                moq=_build_moq_client_config(args, namespace, runner_args.cert_fingerprints),
+            )
+            if upload_url := _advertised_file_upload_url(session_id):
+                result["fileUploadUrl"] = upload_url
+            return result
 
         else:
             raise HTTPException(
@@ -762,7 +1243,7 @@ def _setup_webrtc_routes(
         return
 
     try:
-        from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
+        from pipecat.transports.smallwebrtc.connection import IceServer, SmallWebRTCConnection
         from pipecat.transports.smallwebrtc.request_handler import (
             IceCandidate,
             SmallWebRTCPatchRequest,
@@ -776,11 +1257,11 @@ def _setup_webrtc_routes(
     @app.get("/files/{filename:path}")
     async def download_file(filename: str):
         """Handle file downloads."""
-        if not args.folder:
+        if not args.downloads_folder:
             logger.warning(f"Attempting to download {filename}, but downloads folder not setup.")
             raise HTTPException(404)
 
-        file_path = _resolve_download_path(args.folder, filename)
+        file_path = _resolve_download_path(args.downloads_folder, filename)
         if not file_path.exists():
             raise HTTPException(404)
 
@@ -788,9 +1269,12 @@ def _setup_webrtc_routes(
 
         return FileResponse(path=file_path, media_type=media_type, filename=file_path.name)
 
-    # Initialize the SmallWebRTC request handler
+    # Initialize the SmallWebRTC request handler. The configured ICE servers are
+    # what the bot's own peer connection uses to gather server-reflexive and
+    # relay candidates; without them it only ever offers host candidates.
+    ice_servers = [IceServer(**server) for server in args.ice_servers]
     small_webrtc_handler: SmallWebRTCRequestHandler = SmallWebRTCRequestHandler(
-        esp32_mode=args.esp32, host=args.host
+        ice_servers=ice_servers or None, esp32_mode=args.esp32, host=args.host
     )
 
     @app.post("/api/offer")
@@ -810,12 +1294,15 @@ def _setup_webrtc_routes(
             bot_module = _get_bot_module()
 
             runner_args = SmallWebRTCRunnerArguments(
+                file_storage=RUNNER_FILE_STORAGE,
                 webrtc_connection=connection,
                 body=request.request_data,
                 session_id=resolved_session_id,
             )
             runner_args.cli_args = args
-            background_tasks.add_task(bot_module.bot, runner_args)
+            background_tasks.add_task(
+                _run_bot_session, bot_module.bot(runner_args), resolved_session_id, active_sessions
+            )
 
         # Delegate handling to SmallWebRTCRequestHandler
         answer = await small_webrtc_handler.handle_web_request(
@@ -1007,6 +1494,7 @@ def _setup_whatsapp_routes(app: FastAPI, args: argparse.Namespace):
             """
             bot_module = _get_bot_module()
             runner_args = SmallWebRTCRunnerArguments(
+                file_storage=RUNNER_FILE_STORAGE,
                 webrtc_connection=connection,
                 session_id=str(uuid.uuid4()),
                 body=call,
@@ -1075,10 +1563,13 @@ def _setup_daily_routes(app: FastAPI, args: argparse.Namespace):
             # Start the bot in the background with empty body for GET requests
             bot_module = _get_bot_module()
             runner_args = DailyRunnerArguments(
-                room_url=room_url, token=token, session_id=str(uuid.uuid4())
+                file_storage=RUNNER_FILE_STORAGE,
+                room_url=room_url,
+                token=token,
+                session_id=str(uuid.uuid4()),
             )
             runner_args.cli_args = args
-            asyncio.create_task(bot_module.bot(runner_args))
+            _start_bot_session(bot_module.bot(runner_args))
             return RedirectResponse(room_url)
 
     if args.dialin:
@@ -1179,6 +1670,7 @@ def _setup_daily_routes(app: FastAPI, args: argparse.Namespace):
             # Start bot with dial-in context
             bot_module = _get_bot_module()
             runner_args = DailyRunnerArguments(
+                file_storage=RUNNER_FILE_STORAGE,
                 room_url=room_config.room_url,
                 token=room_config.token,
                 body=request_body.model_dump(),
@@ -1186,7 +1678,7 @@ def _setup_daily_routes(app: FastAPI, args: argparse.Namespace):
             )
             runner_args.cli_args = args
 
-            asyncio.create_task(bot_module.bot(runner_args))
+            _start_bot_session(bot_module.bot(runner_args))
 
             # Return response matching Pipecat Cloud format
             return {
@@ -1196,13 +1688,115 @@ def _setup_daily_routes(app: FastAPI, args: argparse.Namespace):
             }
 
 
+def _setup_sip_routes(app: FastAPI, args: argparse.Namespace):
+    """Set up the Daily SIP-trunk webhook at ``POST /daily-sip-trunk-webhook``.
+
+    A local stand-in for Pipecat Cloud's handler of Daily SIP-trunk
+    notifications, the way ``/daily-dialin-webhook`` stands in for the PSTN
+    dial-in one. A ``sip_client`` trunk provisions a SIP client for each call
+    and POSTs it to the trunk's ``webhook_url``; this route starts the bot on
+    that account and answers at once, while the registrar holds the caller
+    until the bot's REGISTER lands. Like the dial-in route it does not verify
+    the notification's signature; the cloud handler does.
+
+    Expected notification::
+
+        {
+            "event": "sip_trunk.incoming",
+            "sip_client": {"username": ..., "password": ..., "domain": ..., "transport": ...},
+            "call": {"sipCallIdHeader": ..., "From": ..., "To": ..., ...},
+            ...
+        }
+
+    The create-time ``sip_trunk.test`` probe is acknowledged and starts
+    nothing. A notification without a usable ``sip_client`` is refused rather
+    than served from the environment: the caller is addressed to the
+    per-call credential, so no other account could take the call. The whole
+    notification reaches the bot as ``runner_args.body``.
+    """
+    if not _transport_routes_enabled("sip"):
+        return
+
+    @asynccontextmanager
+    async def sip_lifespan(app: FastAPI):
+        yield
+        # Hang up the calls bots transferred before the server exits.
+        waits = list(_sip_call_transfer_waits)
+        for wait in waits:
+            wait.cancel()
+        await asyncio.gather(*waits, return_exceptions=True)
+
+    _add_lifespan_to_app(app, sip_lifespan)
+
+    @app.post("/daily-sip-trunk-webhook")
+    async def handle_sip_trunk_webhook(request: Request):
+        try:
+            data = await request.json()
+        except Exception as e:
+            logger.error(f"Failed to parse SIP-trunk notification: {e}")
+            raise HTTPException(status_code=400, detail="Invalid JSON payload")
+        if not isinstance(data, dict):
+            raise HTTPException(status_code=400, detail="Invalid JSON payload")
+
+        if data.get("event") == "sip_trunk.test":
+            logger.debug("SIP-trunk webhook test received")
+            return {"status": "OK"}
+
+        sip_client = data.get("sip_client")
+        call = data.get("call")
+        if not (
+            isinstance(sip_client, dict)
+            and all(sip_client.get(key) for key in ("username", "password", "domain"))
+            and isinstance(call, dict)
+            and call.get("sipCallIdHeader")
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Missing required fields: sip_client.username, sip_client.password, "
+                    "sip_client.domain, call.sipCallIdHeader"
+                ),
+            )
+
+        session_id = call["sipCallIdHeader"]
+        signed = "x-siptrunk-signature" in request.headers
+        logger.info(
+            f"SIP-trunk call {session_id} from {call.get('From')} to {call.get('To')}"
+            f"{' (duplicate)' if call.get('duplicate') else ''}: "
+            f"{'signed' if signed else 'unsigned'} notification, "
+            f"registrar hint {sip_client.get('preferred_registrar_ip')}"
+        )
+
+        from pipecat.runner.sip import configure, sip_runner_arguments
+
+        async with aiohttp.ClientSession() as session:
+            config = await configure(session, body=data)
+        base = RunnerArguments(body=data, session_id=session_id, file_storage=RUNNER_FILE_STORAGE)
+        base.cli_args = args
+        try:
+            runner_args = sip_runner_arguments(config, base)
+        except ValueError as e:
+            raise HTTPException(status_code=500, detail=str(e))
+
+        bot_module = _get_bot_module()
+        bot_coro = bot_module.bot(runner_args)
+
+        async def _bot_then_wait():
+            await bot_coro
+            await _wait_for_sip_call_transfers(handle_signals=False)
+
+        _start_bot_session(_bot_then_wait())
+        return {"status": "OK", "sessionId": session_id}
+
+
 def _setup_telephony_routes(app: FastAPI, args: argparse.Namespace, ws_used_tokens: set[str]):
     """Set up telephony-specific routes.
 
     The WebSocket endpoint (``/ws``) is always registered so providers can
-    connect directly. The XML webhook (``POST /``) is only registered when a
-    specific telephony transport is chosen via ``-t`` because the XML template
-    is provider-specific and requires a proxy hostname (``--proxy``).
+    connect directly; an eval harness connects there too. The XML webhook
+    (``POST /``) is only registered when a specific telephony transport is
+    chosen via ``-t`` because the XML template is provider-specific and requires
+    a proxy hostname (``--proxy``).
 
     When ``args.ws_auth == "token"``, connections must present a valid HMAC
     session token obtained via ``POST /start``. The token may be supplied as:
@@ -1216,7 +1810,7 @@ def _setup_telephony_routes(app: FastAPI, args: argparse.Namespace, ws_used_toke
     if not _transport_routes_enabled("telephony"):
         return
 
-    if args.transport in TELEPHONY_TRANSPORTS:
+    if args.transport in TELEPHONY_TRANSPORTS and args.transport != "amazon_connect":
         # XML response templates (Exotel doesn't use XML webhooks)
         XML_TEMPLATES = {
             "twilio": f"""<?xml version="1.0" encoding="UTF-8"?>
@@ -1224,14 +1818,12 @@ def _setup_telephony_routes(app: FastAPI, args: argparse.Namespace, ws_used_toke
   <Connect>
     <Stream url="wss://{args.proxy}/ws"></Stream>
   </Connect>
-  <Pause length="40"/>
 </Response>""",
             "telnyx": f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
   <Connect>
     <Stream url="wss://{args.proxy}/ws" bidirectionalMode="rtp"></Stream>
   </Connect>
-  <Pause length="40"/>
 </Response>""",
             "plivo": f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
@@ -1255,7 +1847,35 @@ def _setup_telephony_routes(app: FastAPI, args: argparse.Namespace, ws_used_toke
                 xml_content = XML_TEMPLATES.get(args.transport, "<Response></Response>")
                 return HTMLResponse(content=xml_content, media_type="application/xml")
 
+    def _is_amazon_connect_request(websocket: WebSocket) -> bool:
+        # Connect marks its upgrade request with the A2A extensions header, which lets the
+        # runner tell it apart from other providers before the connection is accepted.
+        if args.transport == "amazon_connect":
+            return True
+        return args.transport is None and "a2a-extensions" in websocket.headers
+
+    async def _handle_amazon_connect_ws(websocket: WebSocket):
+        """Authenticate with the API key Connect sends as a bearer token, then run the bot."""
+        from pipecat.serializers.amazon_connect import EXTENSION_URI
+
+        api_key = os.environ.get("AMAZON_CONNECT_A2A_API_KEY", "")
+        bearer = websocket.headers.get("authorization", "")
+        if not api_key or not hmac.compare_digest(bearer.encode(), f"Bearer {api_key}".encode()):
+            logger.warning(
+                "Amazon Connect connection rejected: invalid bearer token"
+                if api_key
+                else "Amazon Connect connection rejected: AMAZON_CONNECT_A2A_API_KEY is not set"
+            )
+            # Closing before accepting fails the upgrade with an HTTP 403.
+            await websocket.close()
+            return
+        await websocket.accept(headers=[(b"a2a-extensions", EXTENSION_URI.encode())])
+        await _run_telephony_bot(websocket, args)
+
     async def _handle_telephony_ws(websocket: WebSocket, path_token: str | None = None):
+        if _is_amazon_connect_request(websocket):
+            await _handle_amazon_connect_ws(websocket)
+            return
         if args.ws_auth == "token":
             token = path_token or _extract_ws_token(websocket)
             if not token or not _verify_and_consume_ws_token(ws_used_tokens, token):
@@ -1269,6 +1889,8 @@ def _setup_telephony_routes(app: FastAPI, args: argparse.Namespace, ws_used_toke
             return
         await websocket.accept()
         logger.debug("WebSocket connection accepted")
+        # Admitted without Connect's bearer token, so it cannot become a Connect session.
+        websocket.state.pipecat_generic_telephony = True
         await _run_telephony_bot(websocket, args)
 
     @app.websocket("/ws")
@@ -1282,11 +1904,71 @@ def _setup_telephony_routes(app: FastAPI, args: argparse.Namespace, ws_used_toke
         await _handle_telephony_ws(websocket, path_token=token)
 
 
+_MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+
+
+def _setup_file_uploads_routes(app: FastAPI, active_sessions: dict[str, dict[str, Any]]):
+    async def handle_upload(file: UploadFile, session_id: str | None) -> dict[str, Any]:
+        if RUNNER_FILE_STORAGE is None:
+            raise HTTPException(
+                503,
+                "File upload is disabled: start the runner with -u/--uploads-folder to set the uploads directory.",
+            )
+        contents = await file.read(_MAX_UPLOAD_BYTES + 1)
+        if len(contents) > _MAX_UPLOAD_BYTES:
+            raise HTTPException(413, f"File exceeds {_MAX_UPLOAD_BYTES} byte limit")
+        try:
+            file_url = await RUNNER_FILE_STORAGE.save(file.filename or "", contents)
+        except Exception as e:
+            # Custom storage backends raise backend-specific errors (e.g.
+            # botocore's ClientError), so catch everything: the client gets a
+            # clean 500 either way.
+            logger.error(f"Failed to save upload: {e}")
+            raise HTTPException(500, "Failed to save file") from e
+        if session_id is not None:
+            _SESSION_UPLOAD_URLS.setdefault(session_id, []).append(file_url)
+        # Use original filename only for format/mime in response
+        original_name = Path(file.filename or "").name
+        media_type, _ = mimetypes.guess_type(original_name, strict=False)
+        media_type = media_type or file.content_type or "application/octet-stream"
+        # Matches the RTVI File format, so the client can pass it straight
+        # back in a send-file message. The URL is whatever the storage backend
+        # minted (`pipecat:<id>` for local storage); the bot's LLM service
+        # resolves it at completion time via its FileResolver.
+        return {
+            "name": original_name,
+            "source": {"type": "url", "url": file_url},
+            "format": media_type,
+        }
+
+    @app.post("/sessions/{session_id}/files")
+    async def upload_session_file(session_id: str, file: UploadFile = File(...)):  # noqa: B008
+        """Handle file uploads scoped to a session, mirroring Pipecat Cloud's routes.
+
+        Files uploaded here are deleted when the session ends. Requires
+        --uploads-folder (or a custom storage backend) to be set.
+        """
+        if session_id not in active_sessions:
+            raise HTTPException(404, "Invalid or not-yet-ready session_id")
+        return await handle_upload(file, session_id)
+
+    @app.post("/files")
+    async def upload_file(file: UploadFile = File(...)):  # noqa: B008
+        """Handle file uploads without a session, for transports whose clients never learn one.
+
+        Prefer the session-scoped route: files uploaded here are only removed
+        by the storage backend's own retention (e.g. --uploads-folder-max-files
+        trimming), not at session end. Requires --uploads-folder (or a custom
+        storage backend) to be set.
+        """
+        return await handle_upload(file, None)
+
+
 async def _run_daily_direct(args: argparse.Namespace):
     """Run Daily bot with direct connection (no FastAPI server)."""
     try:
         from pipecat.runner.daily import configure
-    except ImportError as e:
+    except ImportError:
         logger.error("Daily transport dependencies not installed.")
         return
 
@@ -1297,7 +1979,10 @@ async def _run_daily_direct(args: argparse.Namespace):
 
         # Direct connections have no request body, so use empty dict
         runner_args = DailyRunnerArguments(
-            room_url=room_url, token=token, session_id=str(uuid.uuid4())
+            file_storage=RUNNER_FILE_STORAGE,
+            room_url=room_url,
+            token=token,
+            session_id=str(uuid.uuid4()),
         )
         runner_args.handle_sigint = True
         runner_args.cli_args = args
@@ -1312,28 +1997,91 @@ async def _run_daily_direct(args: argparse.Namespace):
         await bot_module.bot(runner_args)
 
 
-async def _run_eval(args: argparse.Namespace):
-    """Run a bot with the eval transport (no FastAPI server).
+# Server mode: the bot sessions waiting for a SIP call they transferred.
+# uvicorn exits by raising again the signal that stopped it, and a SIGTERM
+# then ends the process before these tasks would be cancelled, so the
+# server's shutdown cancels them first (see _setup_sip_routes): each wait
+# then hangs its calls up.
+_sip_call_transfer_waits: set[asyncio.Task] = set()
 
-    The eval transport is a ``WebsocketServerTransport`` speaking RTVI that
-    hosts its own local WebSocket server for the harness to connect to. The
-    dev runner here just constructs ``EvalRunnerArguments`` and invokes the bot
-    function directly — no FastAPI routes are needed.
+
+async def _wait_for_sip_call_transfers(handle_signals: bool = True):
+    """Stay up for a call the bot transferred, which lives in this process.
+
+    Such a call is still on the bot's SIP account after the bot's pipeline
+    has ended; see :func:`pipecat.transports.sip.transport.wait_for_call_transfers`.
+
+    Args:
+        handle_signals: Whether SIGINT and SIGTERM end the call while this
+            waits. False in server mode, where the signals are uvicorn's and
+            the server's shutdown ends the call.
     """
-    logger.info("Running with eval transport...")
+    # A bot that never loaded the SIP transport has transferred nothing.
+    transport = sys.modules.get("pipecat.transports.sip.transport")
+    if transport is None:
+        return
+    if handle_signals:
+        await transport.wait_for_call_transfers()
+        return
+    task = asyncio.current_task()
+    assert task is not None  # A coroutine awaited by a task.
+    _sip_call_transfer_waits.add(task)
+    try:
+        await transport.wait_for_call_transfers(handle_signals=False)
+    finally:
+        _sip_call_transfer_waits.discard(task)
 
-    runner_args = EvalRunnerArguments(host=args.host, port=args.port, session_id=str(uuid.uuid4()))
-    runner_args.handle_sigint = True
-    runner_args.cli_args = args
 
-    # A bot may need session data it would normally receive in the /start request
-    # body (e.g. a vision bot's image path). The eval transport has no such
-    # endpoint, so the body is read from a JSON file passed with --runner-body.
-    if args.runner_body:
-        runner_args.body = json.loads(Path(args.runner_body).read_text())
+async def _run_sip(args: argparse.Namespace):
+    """Run a bot with the SIP transport immediately (no FastAPI server).
 
-    bot_module = _get_bot_module()
-    await bot_module.bot(runner_args)
+    baresip registers with the SIP server itself, so there is no HTTP
+    signaling route. The account comes from ``--runner-body`` (a YAML or JSON
+    file whose ``sip_client`` block names it), else the environment, else a
+    temporary Daily SIP client provisioned on the Daily domain and deleted
+    again when the bot exits. The environment's SIP settings are applied by
+    :func:`pipecat.runner.sip.sip_runner_arguments`, which lists them. The
+    body file is also what the bot receives as ``runner_args.body`` (e.g. a
+    dial-out destination), since this mode has no ``/start`` request.
+    """
+    logger.info("Running with SIP transport...")
+
+    from pipecat.runner.sip import cleanup, configure, sip_runner_arguments
+
+    body = _runner_body(args)
+    if body is None:
+        body = {}
+
+    async with aiohttp.ClientSession() as session:
+        try:
+            config = await configure(session, body=body)
+        except Exception as e:
+            logger.error(f"SIP transport: {e}")
+            raise SystemExit(1)
+
+        base = RunnerArguments(
+            body=body, session_id=str(uuid.uuid4()), file_storage=RUNNER_FILE_STORAGE
+        )
+        base.handle_sigint = True
+        base.cli_args = args
+        try:
+            runner_args = sip_runner_arguments(config, base)
+        except ValueError as e:
+            logger.error(f"SIP transport: {e}")
+            raise SystemExit(1)
+
+        bot_module = _get_bot_module()
+
+        print(f"📞 SIP account: {config.user}@{config.domain}")
+        if config.sip_uri:
+            print(f"📞 Dial-in URI: {config.sip_uri}")
+        print()
+
+        try:
+            await bot_module.bot(runner_args)
+            await _wait_for_sip_call_transfers()
+        finally:
+            await cleanup(session, config)
 
 
 async def _run_vonage():
@@ -1342,7 +2090,10 @@ async def _run_vonage():
 
     application_id, session_id, token = await configure_vonage()
     runner_args = VonageRunnerArguments(
-        application_id=application_id, vonage_session_id=session_id, token=token
+        file_storage=RUNNER_FILE_STORAGE,
+        application_id=application_id,
+        vonage_session_id=session_id,
+        token=token,
     )
     runner_args.handle_sigint = True
 
@@ -1376,9 +2127,117 @@ def _validate_and_clean_proxy(proxy: str) -> str:
     return proxy
 
 
+def _parse_ice_servers(value: str | list[str] | None) -> list[dict[str, Any]]:
+    """Parse ICE server configuration into a list of plain dictionaries.
+
+    Accepts either the raw ``PIPECAT_ICE_SERVERS`` environment value (a string)
+    or the tokens collected by ``--ice-servers`` (a list of strings). Each entry
+    is either a bare STUN or TURN URL, or a JSON object with ``urls`` and, for
+    TURN, ``username`` and ``credential``. A string value is read as a whole JSON
+    array when it starts with ``[`` and as a single JSON object when it starts
+    with ``{``; anything else is split on commas into bare URLs.
+
+    Dictionaries are returned rather than ``IceServer`` objects so this stays
+    usable when the WebRTC extra is not installed, and so the same values can be
+    handed to WebRTC clients as JSON.
+
+    Args:
+        value: The raw environment value, the parsed CLI tokens, or None.
+
+    Returns:
+        ICE servers as dictionaries with ``urls`` and optional credentials.
+
+    Raises:
+        ValueError: If an entry is malformed, is missing ``urls``, or carries a
+            key other than ``urls``, ``username``, or ``credential``.
+    """
+    if not value:
+        return []
+
+    if isinstance(value, str):
+        text = value.strip()
+        if text.startswith("["):
+            try:
+                entries: list[Any] = json.loads(text)
+            except json.JSONDecodeError as e:
+                raise ValueError(f"could not parse {text!r} as a JSON array: {e}") from e
+            if not isinstance(entries, list):
+                raise ValueError(f"expected a JSON array of ICE servers, got {text!r}")
+        elif text.startswith("{"):
+            entries = [text]
+        else:
+            entries = [item.strip() for item in text.split(",") if item.strip()]
+    else:
+        entries = list(value)
+
+    allowed_keys = {"urls", "username", "credential"}
+    ice_servers: list[dict[str, Any]] = []
+
+    for entry in entries:
+        if isinstance(entry, str):
+            text = entry.strip()
+            if not text:
+                continue
+            if not text.startswith("{"):
+                ice_servers.append({"urls": text})
+                continue
+            try:
+                entry = json.loads(text)
+            except json.JSONDecodeError as e:
+                raise ValueError(f"could not parse {text!r} as a JSON object: {e}") from e
+
+        if not isinstance(entry, dict):
+            raise ValueError(f"expected a URL or a JSON object, got {entry!r}")
+
+        unknown = set(entry) - allowed_keys
+        if unknown:
+            raise ValueError(
+                f"unsupported key(s) {sorted(unknown)} in {entry!r}; "
+                f"supported keys are {sorted(allowed_keys)}"
+            )
+        if not entry.get("urls"):
+            raise ValueError(f"missing 'urls' in {entry!r}")
+
+        ice_servers.append({key: entry[key] for key in entry if entry[key] is not None})
+
+    return ice_servers
+
+
 def runner_downloads_folder() -> str | None:
     """Returns the folder where files are stored for later download."""
     return RUNNER_DOWNLOADS_FOLDER
+
+
+def _resolve_file_storage(args: argparse.Namespace) -> FileStorage | None:
+    """Determine the storage backend for client uploads, or None to disable them.
+
+    A ``create_file_storage() -> FileStorage | None`` function defined in the
+    bot module (alongside ``bot()``) takes precedence: any host that runs the
+    bot — this runner, or a cloud platform's base image — discovers and calls
+    it the same way, so a bot brings its own backend (e.g. a cloud bucket)
+    without host-specific wiring. The factory must be synchronous. Without
+    one, ``-u/--uploads-folder`` backs uploads with local disk; with neither,
+    uploads are disabled.
+
+    Whatever backend wins here serves the upload endpoints and is injected
+    into the bot as ``runner_args.file_storage``.
+    """
+    try:
+        bot_module = _get_bot_module()
+    except ImportError:
+        # No bot module yet: per-session discovery will surface the error
+        # with its usual message. Uploads just fall back to the flag.
+        bot_module = None
+    factory = getattr(bot_module, "create_file_storage", None)
+    if factory is not None:
+        file_storage = factory()
+        if asyncio.iscoroutine(file_storage):
+            file_storage.close()
+            raise TypeError("create_file_storage() must be synchronous (got a coroutine)")
+        return file_storage
+    if args.uploads_folder:
+        return LocalFileStorage(args.uploads_folder, args.uploads_folder_max_files)
+    return None
 
 
 def runner_host() -> str:
@@ -1408,14 +2267,23 @@ def main(parser: argparse.ArgumentParser | None = None):
        - --host: Server host address (default: localhost)
        - --port: Server port (default: 7860)
        - -t/--transport: Restrict to a single transport and set as default for /start
-         (daily, webrtc, websocket, twilio, telnyx, plivo, exotel). Omit to support
+         (daily, livekit, sip, webrtc, websocket, twilio, telnyx, plivo, exotel). Omit to support
          all transports.
+         ``-t eval`` is deprecated and ignored: an eval harness connects to the
+         server's ``/ws`` route.
        - -x/--proxy: Public proxy hostname for telephony webhooks
-       - -d/--direct: Connect directly to Daily room (automatically sets transport to daily)
-       - -f/--folder: Path to downloads folder
+       - -d/--direct: Run the bot immediately with no HTTP server: join the Daily room
+         (the default, sets transport to daily) or register the SIP account (-t sip)
+       - -f/--downloads-folder: Path to folder for files available for download
+       - -u/--uploads-folder: Path to folder for client uploads (short-lived; default:
+         the PIPECAT_UPLOADS_FOLDER env var)
+       - --uploads-folder-max-files: Max files in uploads folder (default: 10)
+       - --runner-body: YAML or JSON file read as the body of each WebSocket session
        - --dialin/--no-dialin: Mount the Daily PSTN dial-in webhook for -t daily
          (on by default; --no-dialin disables it)
        - --esp32: Enable SDP munging for ESP32 compatibility (requires --host with IP address)
+       - --ice-servers: STUN and TURN servers for the WebRTC transport, as bare URLs or as
+         JSON objects when credentials are needed (default: the PIPECAT_ICE_SERVERS env var)
        - --whatsapp: Ensure required WhatsApp environment variables are present
        - -v/--verbose: Increase logging verbosity
 
@@ -1426,7 +2294,7 @@ def main(parser: argparse.ArgumentParser | None = None):
             ones. Custom args are accessible via `runner_args.cli_args`.
 
     """
-    global RUNNER_DOWNLOADS_FOLDER, RUNNER_HOST, RUNNER_PORT
+    global RUNNER_DOWNLOADS_FOLDER, RUNNER_FILE_STORAGE, RUNNER_HOST, RUNNER_PORT
 
     if not parser:
         parser = argparse.ArgumentParser(description="Pipecat Development Runner")
@@ -1436,7 +2304,17 @@ def main(parser: argparse.ArgumentParser | None = None):
         "-t",
         "--transport",
         type=str,
-        choices=["daily", "eval", "vonage", "webrtc", "websocket", *TELEPHONY_TRANSPORTS],
+        choices=[
+            "daily",
+            "eval",
+            "livekit",
+            "moq",
+            "sip",
+            "vonage",
+            "webrtc",
+            "websocket",
+            *TELEPHONY_TRANSPORTS,
+        ],
         default=None,
         help=(
             "Restrict the server to a single transport and set it as the default for /start. "
@@ -1449,14 +2327,48 @@ def main(parser: argparse.ArgumentParser | None = None):
         "--direct",
         action="store_true",
         default=False,
-        help="Connect directly to Daily room (automatically sets transport to daily)",
+        help=(
+            "Run the bot immediately with no HTTP server: join the Daily room (default, "
+            "sets transport to daily) or register the SIP account (-t sip)"
+        ),
     )
-    parser.add_argument("-f", "--folder", type=str, help="Path to downloads folder")
+    parser.add_argument(
+        "-f",
+        "--downloads-folder",
+        type=str,
+        dest="downloads_folder",
+        help="Path to folder for files available for download",
+    )
+    # left in for backward compatibility but deprecated in favor of --downloads-folder
+    parser.add_argument(
+        "--folder",
+        type=str,
+        dest="downloads_folder",
+        help="Path to folder for files available for download. (Deprecated: use --downloads-folder instead)",
+    )
+    parser.add_argument(
+        "-u",
+        "--uploads-folder",
+        type=str,
+        dest="uploads_folder",
+        default=os.getenv("PIPECAT_UPLOADS_FOLDER"),
+        help=(
+            "Path to folder for client uploads (short-lived; max files enforced). "
+            "Defaults to the PIPECAT_UPLOADS_FOLDER environment variable."
+        ),
+    )
+    parser.add_argument(
+        "--uploads-folder-max-files",
+        type=int,
+        default=10,
+        dest="uploads_folder_max_files",
+        help="Max files to keep in uploads folder; oldest removed (default: 10)",
+    )
     parser.add_argument(
         "--runner-body",
         type=str,
         default=None,
-        help="Path to a JSON file with the runner args body (e.g. a vision bot's image path under -t eval)",
+        help="Path to a YAML or JSON file with the runner args body for WebSocket sessions (e.g. a vision bot's image path under an eval)",
     )
     parser.add_argument(
         "-v", "--verbose", action="count", default=0, help="Increase logging verbosity"
@@ -1494,6 +2406,21 @@ def main(parser: argparse.ArgumentParser | None = None):
             "or 'none'."
         ),
     )
+    parser.add_argument(
+        "--ice-servers",
+        dest="ice_servers",
+        nargs="*",
+        default=os.getenv("PIPECAT_ICE_SERVERS"),
+        metavar="SERVER",
+        help=(
+            "STUN and TURN servers the WebRTC transport should use, given as bare URLs "
+            "(e.g. stun:stun.l.google.com:19302) or, when a TURN server needs credentials, "
+            'as JSON objects (e.g. \'{"urls": "turn:turn.example.com:3478", '
+            '"username": "user", "credential": "pass"}\'). Defaults to the PIPECAT_ICE_SERVERS '
+            "environment variable, which takes the same entries comma-separated or as a "
+            "JSON array. Without this the bot gathers host candidates only."
+        ),
+    )
     _env_origins = [
         o.strip() for o in os.getenv("PIPECAT_ALLOWED_ORIGINS", "").split(",") if o.strip()
     ]
@@ -1510,19 +2437,149 @@ def main(parser: argparse.ArgumentParser | None = None):
         ),
     )
 
+    # MOQ-specific arguments.
+    #
+    # Mode is selected by --moq-connect:
+    #   server (default): bot binds its own UDP socket at --moq-bind and
+    #           needs --moq-tls-cert/--moq-tls-key (prod) or
+    #           --moq-tls-generate <hostname> (dev).
+    #   client (--moq-connect <url>): bot and browser both dial that relay
+    #           and rendezvous on a shared namespace.
+    parser.add_argument(
+        "--moq-connect",
+        type=str,
+        default=None,
+        metavar="URL",
+        help=(
+            "Relay URL for both the bot and the browser to dial, e.g. "
+            "https://cdn.moq.dev/anon. Passing this selects client mode; "
+            "without it the bot serves its own socket. "
+            "Format: <scheme>://<host>[:port]<path>."
+        ),
+    )
+    parser.add_argument(
+        "--moq-bind",
+        type=str,
+        default=None,
+        metavar="ADDR:PORT",
+        help=(
+            "Local UDP bind address. Serve mode: the listen address "
+            f"(default: {DEFAULT_MOQ_SERVE_BIND}). Client mode: the dial "
+            "source address (an ephemeral port if unset)."
+        ),
+    )
+    parser.add_argument(
+        "--moq-serve",
+        action="store_true",
+        default=None,
+        help=(
+            "Run the bot as a MOQ server — the bot binds its own UDP socket and "
+            "accepts the browser's direct connection (no separate moq-relay needed). "
+            "Requires --moq-tls-cert/--moq-tls-key (production) or "
+            "--moq-tls-generate <hostname> (self-signed dev cert). This is already "
+            "the default, so it's only needed to override a --moq-connect relay."
+        ),
+    )
+    parser.add_argument(
+        "--moq-namespace",
+        type=str,
+        default=None,
+        help=(
+            "MOQ namespace/room. Defaults to 'pipecat' in server mode. In client "
+            "mode each session gets its own random namespace instead, since the "
+            "relay is shared — set this only to pin a well-known room."
+        ),
+    )
+    parser.add_argument(
+        "--moq-bot-id",
+        type=str,
+        default=DEFAULT_MOQ_BOT_ID,
+        help="This bot's participant id; it publishes under <namespace>/<bot-id> (default: response, the direction the bot carries)",
+    )
+    parser.add_argument(
+        "--moq-client-id",
+        type=str,
+        default=DEFAULT_MOQ_CLIENT_ID,
+        help="The peer's participant id; the bot subscribes to <namespace>/<client-id> (default: request)",
+    )
+    parser.add_argument(
+        "--moq-tls-cert",
+        type=str,
+        default=None,
+        metavar="PEM",
+        help=(
+            "Path to a PEM-encoded TLS certificate chain. In server mode, used as the "
+            "listening server's cert (pair with --moq-tls-key). In client mode, used "
+            "only to send the fingerprint to the browser for WebTransport cert pinning "
+            "against a self-signed relay (a CA-signed relay needs no pinning)."
+        ),
+    )
+    parser.add_argument(
+        "--moq-tls-key",
+        type=str,
+        default=None,
+        metavar="PEM",
+        help=("Path to the PEM-encoded private key matching --moq-tls-cert (server mode)."),
+    )
+    parser.add_argument(
+        "--moq-tls-insecure",
+        action="store_true",
+        default=False,
+        help=(
+            "Dev only: disable TLS certificate verification when dialing the relay. "
+            "Ignored in server mode."
+        ),
+    )
+    parser.add_argument(
+        "--moq-tls-generate",
+        type=str,
+        default=None,
+        metavar="HOSTNAME",
+        help=(
+            "Server mode, dev only: generate a self-signed TLS cert for HOSTNAME. "
+            "Defaults to a self-signed cert for localhost when no TLS config is "
+            "given at all. Mutually exclusive with --moq-tls-cert/--moq-tls-key."
+        ),
+    )
+
     args = parser.parse_args()
 
     # Validate and clean proxy hostname
     if args.proxy:
         args.proxy = _validate_and_clean_proxy(args.proxy)
 
-    # --direct implies Daily transport
+    # Normalize ICE servers from either the CLI tokens or PIPECAT_ICE_SERVERS
+    try:
+        args.ice_servers = _parse_ice_servers(args.ice_servers)
+    except ValueError as e:
+        logger.error(f"Invalid ICE server configuration: {e}")
+        return
+
+    # An eval harness connects to the WebSocket routes the server always has.
+    if args.transport == "eval":
+        logger.warning(
+            "`-t eval` is deprecated since 1.13.0 and will be removed in 2.0.0. "
+            "Run the bot without `-t`; the eval harness connects to ws://<host>:<port>/ws."
+        )
+        args.transport = None
+
+    # --direct implies Daily transport unless SIP was asked for
     if args.direct:
         if args.transport is None or args.transport == "daily":
             args.transport = "daily"
-        else:
-            logger.error("--direct flag only works with Daily transport (-t daily)")
+        elif args.transport != "sip":
+            logger.error(
+                "--direct works with the Daily (-t daily) and SIP (-t sip) transports only"
+            )
             return
+
+    # Resolve MoQ args (parses --moq-connect, applies serve-mode defaults,
+    # warns on conflicting flags). Stashes derived host/port/path/bind on `args`.
+    # Always run this — not just for -t moq — so args.moq_host etc. are populated
+    # whenever a client requests the moq transport at /start, even when the runner
+    # supports all transports (args.transport is None).
+    if not _validate_moq_args(args):
+        return
 
     # Validate ESP32 requirements
     if args.esp32 and args.host == "localhost":
@@ -1532,27 +2589,31 @@ def main(parser: argparse.ArgumentParser | None = None):
     # The dial-in webhook is mounted only inside _setup_daily_routes, so --dialin is a
     # no-op for non-Daily transports; nothing to validate here.
 
+    _ensure_utf8_output()
+
     # Log level
     logger.remove()
     logger.add(sys.stderr, level="TRACE" if args.verbose else "DEBUG")
 
-    # Handle direct Daily connection (no FastAPI server)
+    # Print overall dev runner banner
+    _print_dev_runner_banner()
+
+    # Resolve uploads storage before any transport flow runs, so every flow
+    # (including the serverless ones below) injects it into runner_args.
+    RUNNER_FILE_STORAGE = _resolve_file_storage(args)
+
+    # Handle direct connections (no FastAPI server): the SIP account registers at
+    # once, or the Daily room is joined
     if args.direct:
         print()
+        if args.transport == "sip":
+            asyncio.run(_run_sip(args))
+            return
         print("🚀 Connecting directly to Daily room...")
         print()
 
         # Run direct Daily connection
         asyncio.run(_run_daily_direct(args))
-        return
-
-    # Handle eval transport (no FastAPI server — the WebSocket server transport
-    # runs its own WS server)
-    if args.transport == "eval":
-        print()
-        print(f"🚀 Bot ready! (eval transport on ws://{args.host}:{args.port})")
-        print()
-        asyncio.run(_run_eval(args))
         return
 
     # Print startup message
@@ -1562,7 +2623,7 @@ def main(parser: argparse.ArgumentParser | None = None):
         print()
         return
 
-    RUNNER_DOWNLOADS_FOLDER = args.folder
+    RUNNER_DOWNLOADS_FOLDER = args.downloads_folder
     RUNNER_HOST = args.host
     RUNNER_PORT = args.port
 

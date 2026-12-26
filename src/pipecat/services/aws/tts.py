@@ -12,21 +12,23 @@ supporting multiple languages, voices, and SSML features.
 
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
+from xml.sax.saxutils import escape
 
 from loguru import logger
 from pydantic import BaseModel
 
-from pipecat.audio.utils import create_stream_resampler
 from pipecat.frames.frames import (
     ErrorFrame,
     Frame,
     TTSAudioRawFrame,
 )
 from pipecat.services.aws.utils import resolve_credentials
-from pipecat.services.settings import NOT_GIVEN, TTSSettings, _NotGiven
+from pipecat.services.settings import TTSSettings
 from pipecat.services.tts_service import TTSService
 from pipecat.transcriptions.language import Language, resolve_language
+from pipecat.utils.deprecation import deprecated
 from pipecat.utils.tracing.service_decorators import traced_tts
+from pipecat.utils.types import NOT_GIVEN, NotGiven
 
 try:
     import aiobotocore.session
@@ -52,6 +54,9 @@ def language_to_aws_language(language: Language) -> str:
         # Arabic
         Language.AR: "arb",
         Language.AR_AE: "ar-AE",
+        # Basque
+        Language.EU: "eu-ES",
+        Language.EU_ES: "eu-ES",
         # Catalan
         Language.CA: "ca-ES",
         # Chinese
@@ -69,8 +74,10 @@ def language_to_aws_language(language: Language) -> str:
         Language.EN: "en-US",  # Default to US English
         Language.EN_AU: "en-AU",
         Language.EN_GB: "en-GB",
+        Language.EN_IE: "en-IE",
         Language.EN_IN: "en-IN",
         Language.EN_NZ: "en-NZ",
+        Language.EN_SG: "en-SG",
         Language.EN_US: "en-US",
         Language.EN_ZA: "en-ZA",
         # Finnish
@@ -79,12 +86,18 @@ def language_to_aws_language(language: Language) -> str:
         Language.FR: "fr-FR",
         Language.FR_BE: "fr-BE",
         Language.FR_CA: "fr-CA",
+        # Galician
+        Language.GL: "gl-ES",
+        Language.GL_ES: "gl-ES",
         # German
         Language.DE: "de-DE",
         Language.DE_AT: "de-AT",
         Language.DE_CH: "de-CH",
         # Hindi
         Language.HI: "hi-IN",
+        # Hungarian
+        Language.HU: "hu-HU",
+        Language.HU_HU: "hu-HU",
         # Icelandic
         Language.IS: "is-IS",
         # Italian
@@ -107,6 +120,9 @@ def language_to_aws_language(language: Language) -> str:
         Language.RO: "ro-RO",
         # Russian
         Language.RU: "ru-RU",
+        # Slovak
+        Language.SK: "sk-SK",
+        Language.SK_SK: "sk-SK",
         # Spanish
         Language.ES: "es-ES",
         Language.ES_MX: "es-MX",
@@ -133,13 +149,20 @@ class AWSPollyTTSSettings(TTSSettings):
         rate: Speech rate adjustment.
         volume: Voice volume adjustment.
         lexicon_names: List of pronunciation lexicons to apply.
+
+            Another way to guide pronunciation is to pass
+            :func:`~pipecat.utils.text.transforms.replace_text` find-and-replace rules
+            through the ``text_transforms`` parameter. Pipecat applies them before the
+            text reaches the provider, so the same rules can work across TTS services
+            and depend less on what each provider supports. They're worth trying if this
+            setting isn't giving you the results you want.
     """
 
-    engine: str | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    pitch: str | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    rate: str | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    volume: str | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    lexicon_names: list[str] | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    engine: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    pitch: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    rate: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    volume: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    lexicon_names: list[str] | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
 
 class AWSPollyTTSService(TTSService):
@@ -153,11 +176,16 @@ class AWSPollyTTSService(TTSService):
     Settings = AWSPollyTTSSettings
     _settings: Settings
 
+    @deprecated(
+        "`AWSPollyTTSService.InputParams` is deprecated since 0.0.105 and will be removed in "
+        "2.0.0. Use `AWSPollyTTSService.Settings` instead."
+    )
     class InputParams(BaseModel):
         """Input parameters for AWS Polly TTS configuration.
 
         .. deprecated:: 0.0.105
             Use ``AWSPollyTTSService.Settings`` directly via the ``settings`` parameter instead.
+            Will be removed in 2.0.0.
 
         Parameters:
             engine: TTS engine to use ('standard', 'neural', etc.).
@@ -202,12 +230,14 @@ class AWSPollyTTSService(TTSService):
 
                 .. deprecated:: 0.0.105
                     Use ``settings=AWSPollyTTSService.Settings(voice=...)`` instead.
+                    Will be removed in 2.0.0.
 
             sample_rate: Audio sample rate. If None, uses service default.
             params: Additional input parameters for voice customization.
 
                 .. deprecated:: 0.0.105
                     Use ``settings=AWSPollyTTSService.Settings(...)`` instead.
+                    Will be removed in 2.0.0.
 
             settings: Runtime-updatable settings. When provided alongside deprecated
                 parameters, ``settings`` values take precedence.
@@ -253,7 +283,8 @@ class AWSPollyTTSService(TTSService):
             **kwargs,
         )
 
-        # Resolve credentials using the shared chain (explicit → env → botocore).
+        # Explicit or environment keys. Without them, each client takes its
+        # credentials from the session's default chain, which renews them.
         self._aws_params = resolve_credentials(
             aws_access_key_id=aws_access_key_id,
             aws_secret_access_key=api_key,
@@ -262,8 +293,6 @@ class AWSPollyTTSService(TTSService):
         ).to_boto_kwargs()
 
         self._aws_session = aiobotocore.session.get_session()
-
-        self._resampler = create_stream_resampler()
 
     def can_generate_metrics(self) -> bool:
         """Check if this service can generate processing metrics.
@@ -304,7 +333,9 @@ class AWSPollyTTSService(TTSService):
         if prosody_attrs:
             ssml += f"<prosody {' '.join(prosody_attrs)}>"
 
-        ssml += text
+        # Escape XML-reserved characters so arbitrary text can't break the
+        # SSML document (Polly rejects it with InvalidSsmlException).
+        ssml += escape(text)
 
         if prosody_attrs:
             ssml += "</prosody>"
@@ -328,11 +359,11 @@ class AWSPollyTTSService(TTSService):
         Yields:
             Frame: Audio frames containing the synthesized speech.
         """
-        logger.debug(f"{self}: Generating TTS [{text}]")
-
         try:
             # Construct the parameters dictionary
             ssml = self._construct_ssml(text)
+            # AWS only supports 8000 and 16000 for PCM.
+            sample_rate = 8000 if self.sample_rate == 8000 else 16000
 
             params = {
                 "Text": ssml,
@@ -340,8 +371,7 @@ class AWSPollyTTSService(TTSService):
                 "OutputFormat": "pcm",
                 "VoiceId": self._settings.voice,
                 "Engine": self._settings.engine,
-                # AWS only supports 8000 and 16000 for PCM. We select 16000.
-                "SampleRate": "16000",
+                "SampleRate": str(sample_rate),
                 "LexiconNames": self._settings.lexicon_names,
             }
 
@@ -361,8 +391,6 @@ class AWSPollyTTSService(TTSService):
                     logger.error(f"{self} No audio stream in response")
                     return
 
-                audio_data = await self._resampler.resample(audio_data, 16000, self.sample_rate)
-
                 await self.start_tts_usage_metrics(text)
 
                 CHUNK_SIZE = self.chunk_size
@@ -371,7 +399,7 @@ class AWSPollyTTSService(TTSService):
                     chunk = audio_data[i : i + CHUNK_SIZE]
                     if len(chunk) > 0:
                         await self.stop_ttfb_metrics()
-                        frame = TTSAudioRawFrame(chunk, self.sample_rate, 1, context_id=context_id)
+                        frame = TTSAudioRawFrame(chunk, sample_rate, 1, context_id=context_id)
                         yield frame
 
         except (BotoCoreError, ClientError) as error:

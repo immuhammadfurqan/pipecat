@@ -57,14 +57,12 @@ from pipecat.frames.frames import (
     VADUserStoppedSpeakingFrame,
 )
 from pipecat.pipeline.pipeline import Pipeline
-from pipecat.pipeline.worker import PipelineParams, PipelineWorker
+from pipecat.pipeline.worker import PipelineParams, PipelineWorker, ProcessorUnusablePolicy
 from pipecat.processors.audio.vad_processor import VADProcessor
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.runner.types import RunnerArguments
 from pipecat.runner.utils import create_transport
-from pipecat.transports.base_transport import BaseTransport, TransportParams
-from pipecat.transports.daily.transport import DailyParams
-from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
+from pipecat.transports.base_transport import BaseTransport
 from pipecat.workers.runner import WorkerRunner
 
 load_dotenv(override=True)
@@ -144,45 +142,37 @@ class VADEventLogger(FrameProcessor):
 
 aic_filter = AICFilter(
     license_key=os.environ["AIC_SDK_LICENSE"],
-    model_id="quail-vf-2.1-l-16khz",
+    model_id="quail-vf-2.3-l-16khz",
     enhancement_level=0.8,
 )
 aic_vad_analyzer = LoggingAICQuailVADAnalyzer(
     license_key=os.environ["AIC_SDK_LICENSE"],
 )
 
-# VAD is driven by a VADProcessor in the pipeline (modern pipecat path).
-# TransportParams here only enables audio input + the AICFilter; the VAD
-# analyzer is wired via VADProcessor below.
-transport_params = {
-    "daily": lambda: DailyParams(
-        audio_in_enabled=True,
-        audio_in_filter=aic_filter,
-    ),
-    "twilio": lambda: FastAPIWebsocketParams(
-        audio_in_enabled=True,
-        audio_in_filter=aic_filter,
-    ),
-    "webrtc": lambda: TransportParams(
-        audio_in_enabled=True,
-        audio_in_filter=aic_filter,
-    ),
-}
-
 
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments) -> None:
     logger.info("VAD-only test bot starting")
     vad_processor = VADProcessor(vad_analyzer=aic_vad_analyzer)
     pipeline = Pipeline([transport.input(), vad_processor, VADEventLogger()])
-    worker = PipelineWorker(pipeline, params=PipelineParams(enable_metrics=False))
+    worker = PipelineWorker(
+        pipeline,
+        params=PipelineParams(enable_metrics=False),
+        processor_unusable_policy=ProcessorUnusablePolicy.END,
+    )
     runner = WorkerRunner(handle_sigint=runner_args.handle_sigint)
+
     await runner.add_workers(worker)
     await runner.run()
 
 
 async def bot(runner_args: RunnerArguments) -> None:
     """Main bot entry point compatible with Pipecat Cloud."""
-    transport = await create_transport(runner_args, transport_params)
+    transport = await create_transport(
+        runner_args,
+        audio_in_enabled=True,
+        audio_out_enabled=False,
+        audio_in_filter=aic_filter,
+    )
     await run_bot(transport, runner_args)
 
 

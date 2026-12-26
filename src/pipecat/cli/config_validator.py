@@ -49,15 +49,16 @@ def validate_and_build_config(
     client_framework: str | None = None,
     client_server: str | None = None,
     daily_pstn_mode: str | None = None,
-    twilio_daily_sip_mode: str | None = None,
+    sip_mode: str | None = None,
     recording: bool = False,
     transcription: bool = False,
     video_input: bool = False,
     video_output: bool = False,
     deploy_to_cloud: bool = True,
     enable_krisp: bool = False,
+    min_agents: int = 0,
     observability: bool = False,
-    enable_eval: bool = False,
+    enable_eval: bool = True,
 ) -> ProjectConfig:
     """Validate all inputs and build a ProjectConfig.
 
@@ -75,9 +76,10 @@ def validate_and_build_config(
     if not name:
         errors.append("--name is required")
 
-    if not bot_type:
-        errors.append("--bot-type is required (web or telephony)")
-    elif bot_type not in ("web", "telephony"):
+    # --bot-type is optional in non-interactive mode: when omitted it is inferred
+    # from the transports below (a forking question for the interactive wizard, but
+    # the transports already determine it headless). Only validate it when given.
+    if bot_type and bot_type not in ("web", "telephony"):
         errors.append(f"--bot-type must be 'web' or 'telephony', got '{bot_type}'")
 
     if not transport:
@@ -92,7 +94,7 @@ def validate_and_build_config(
     all_transports = ServiceRegistry.WEBRTC_TRANSPORTS + ServiceRegistry.TELEPHONY_TRANSPORTS
     valid_transport_values = _get_valid_values(all_transports)
     # Also accept the generic names that need mode resolution
-    generic_transport_names = {"daily_pstn", "twilio_daily_sip"}
+    generic_transport_names = {"daily_pstn", "sip"}
     webrtc_values = _get_valid_values(ServiceRegistry.WEBRTC_TRANSPORTS)
     telephony_values = _get_valid_values(ServiceRegistry.TELEPHONY_TRANSPORTS)
 
@@ -114,20 +116,16 @@ def validate_and_build_config(
                 else:
                     resolved = f"daily_pstn_{daily_pstn_mode.replace('-', '')}"
                     resolved_transports.append(resolved)
-            elif t == "twilio_daily_sip":
+            elif t == "sip":
                 # Needs mode resolution
-                if not twilio_daily_sip_mode:
+                if not sip_mode:
                     errors.append(
-                        "--twilio-daily-sip-mode is required when transport is 'twilio_daily_sip' "
-                        "(dial-in or dial-out)"
+                        "--sip-mode is required when transport is 'sip' (dial-in or dial-out)"
                     )
-                elif twilio_daily_sip_mode not in ("dial-in", "dial-out"):
-                    errors.append(
-                        f"--twilio-daily-sip-mode must be 'dial-in' or 'dial-out', "
-                        f"got '{twilio_daily_sip_mode}'"
-                    )
+                elif sip_mode not in ("dial-in", "dial-out"):
+                    errors.append(f"--sip-mode must be 'dial-in' or 'dial-out', got '{sip_mode}'")
                 else:
-                    resolved = f"twilio_daily_sip_{twilio_daily_sip_mode.replace('-', '')}"
+                    resolved = f"sip_{sip_mode.replace('-', '')}"
                     resolved_transports.append(resolved)
             elif t in valid_transport_values:
                 resolved_transports.append(t)
@@ -135,13 +133,19 @@ def validate_and_build_config(
                 all_valid = sorted(set(valid_transport_values) | generic_transport_names)
                 errors.append(f"Unknown transport '{t}'. Valid transports: {', '.join(all_valid)}")
 
+    # Infer bot_type from the transports when it wasn't given: telephony if any
+    # transport is a telephony transport, otherwise web. (Explicit values are
+    # validated against the transports by the cross-check below.)
+    if not bot_type and resolved_transports:
+        bot_type = "telephony" if any(t in telephony_values for t in resolved_transports) else "web"
+
     # Cross-check transport vs bot_type
     if bot_type and resolved_transports:
         for t in resolved_transports:
             if bot_type == "web" and t in telephony_values:
                 errors.append(f"Transport '{t}' is a telephony transport but bot-type is 'web'")
             elif bot_type == "telephony" and t in webrtc_values:
-                # WebRTC transports are allowed for telephony bots (local testing)
+                # Telephony bots may also serve WebRTC transports in production
                 pass
 
     # --- Mode-specific service validation ---
@@ -196,8 +200,6 @@ def validate_and_build_config(
                 f"Unknown video service '{video}'. "
                 f"Valid: {', '.join(_get_valid_values(ServiceRegistry.VIDEO_SERVICES))}"
             )
-        if bot_type == "telephony":
-            errors.append("Video services are only available for web bots")
 
     # --- Client validation ---
     generate_client = False
@@ -214,7 +216,12 @@ def validate_and_build_config(
             errors.append("--client-framework is only available for web bots")
         if client_framework == "react":
             generate_client = True
-            if client_server and client_server not in ("vite", "nextjs"):
+            if not client_server:
+                errors.append(
+                    "--client-server is required when --client-framework is 'react' "
+                    "(vite or nextjs)"
+                )
+            elif client_server not in ("vite", "nextjs"):
                 errors.append(f"--client-server must be 'vite' or 'nextjs', got '{client_server}'")
         elif client_framework == "vanilla":
             generate_client = True
@@ -226,22 +233,35 @@ def validate_and_build_config(
         errors.append("--client-server requires --client-framework")
 
     # --- Cross-field constraints ---
-    if video_input and bot_type == "telephony":
-        errors.append("--video-input is only available for web bots")
-    if video_output and bot_type == "telephony":
-        errors.append("--video-output is only available for web bots")
+    # Video needs a main transport that carries it; telephony and WebSocket are audio only.
+    carries_video = bot_type == "web" and any(
+        t in ServiceRegistry.VIDEO_TRANSPORTS for t in resolved_transports
+    )
+    video_transports = ", ".join(sorted(ServiceRegistry.VIDEO_TRANSPORTS))
+    for flag, requested in (
+        ("--video", video),
+        ("--video-input", video_input),
+        ("--video-output", video_output),
+    ):
+        if requested and resolved_transports and not carries_video:
+            errors.append(f"{flag} needs a transport that carries video: {video_transports}")
     if enable_krisp and not deploy_to_cloud:
         errors.append("--enable-krisp requires --deploy-to-cloud")
+    # bool is an int subclass, so a JSON `true` would otherwise pass as 1.
+    if isinstance(min_agents, bool) or not isinstance(min_agents, int) or min_agents < 0:
+        errors.append(f"--min-agents must be a whole number, 0 or more, got '{min_agents}'")
+    elif min_agents > 0 and not deploy_to_cloud:
+        errors.append("--min-agents requires --deploy-to-cloud")
 
     # --- Daily PSTN mode without matching transport ---
     if daily_pstn_mode and transport and "daily_pstn" not in transport:
         has_pstn = any(t.startswith("daily_pstn") for t in transport)
         if not has_pstn:
             errors.append("--daily-pstn-mode specified but no 'daily_pstn' transport")
-    if twilio_daily_sip_mode and transport and "twilio_daily_sip" not in transport:
-        has_sip = any(t.startswith("twilio_daily_sip") for t in transport)
+    if sip_mode and transport and "sip" not in transport:
+        has_sip = any(t.startswith("sip") for t in transport)
         if not has_sip:
-            errors.append("--twilio-daily-sip-mode specified but no 'twilio_daily_sip' transport")
+            errors.append("--sip-mode specified but no 'sip' transport")
 
     # Bail out with all errors
     if errors:
@@ -253,18 +273,18 @@ def validate_and_build_config(
     if video:
         video_output = True
 
-    # Resolve daily_pstn_mode / twilio_daily_sip_mode from the resolved transport names
+    # Resolve daily_pstn_mode / sip_mode from the resolved transport names
     resolved_daily_pstn_mode = None
-    resolved_twilio_daily_sip_mode = None
+    resolved_sip_mode = None
     for t in resolved_transports:
         if t == "daily_pstn_dialin":
             resolved_daily_pstn_mode = "dial-in"
         elif t == "daily_pstn_dialout":
             resolved_daily_pstn_mode = "dial-out"
-        elif t == "twilio_daily_sip_dialin":
-            resolved_twilio_daily_sip_mode = "dial-in"
-        elif t == "twilio_daily_sip_dialout":
-            resolved_twilio_daily_sip_mode = "dial-out"
+        elif t == "sip_dialin":
+            resolved_sip_mode = "dial-in"
+        elif t == "sip_dialout":
+            resolved_sip_mode = "dial-out"
 
     # Validation above raises ConfigValidationError on any collected error before
     # reaching here, so these required fields are present and valid; assert to narrow
@@ -287,13 +307,14 @@ def validate_and_build_config(
         client_framework=resolved_client_framework,
         client_server=resolved_client_server,
         daily_pstn_mode=resolved_daily_pstn_mode,
-        twilio_daily_sip_mode=resolved_twilio_daily_sip_mode,
+        sip_mode=resolved_sip_mode,
         video_input=video_input,
         video_output=video_output,
         recording=recording,
         transcription=transcription,
         deploy_to_cloud=deploy_to_cloud,
         enable_krisp=enable_krisp,
+        min_agents=min_agents,
         enable_observability=observability,
         enable_eval=enable_eval,
     )
@@ -307,7 +328,7 @@ def load_config_from_file(path: Path) -> dict:
         FileNotFoundError: If the file does not exist.
         json.JSONDecodeError: If the file is not valid JSON.
     """
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         return json.load(f)
 
 
@@ -327,13 +348,14 @@ def config_to_json(config: ProjectConfig) -> str:
         "client_framework": config.client_framework,
         "client_server": config.client_server,
         "daily_pstn_mode": config.daily_pstn_mode,
-        "twilio_daily_sip_mode": config.twilio_daily_sip_mode,
+        "sip_mode": config.sip_mode,
         "video_input": config.video_input,
         "video_output": config.video_output,
         "recording": config.recording,
         "transcription": config.transcription,
         "deploy_to_cloud": config.deploy_to_cloud,
         "enable_krisp": config.enable_krisp,
+        "min_agents": config.min_agents,
         "enable_observability": config.enable_observability,
         "enable_eval": config.enable_eval,
     }

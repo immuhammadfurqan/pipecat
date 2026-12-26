@@ -11,21 +11,21 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
-from pipecat.adapters.schemas.direct_function import DirectFunctionWrapper
+from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.clocks.system_clock import SystemClock
-from pipecat.frames.frames import EndFrame, Frame, StartFrame
+from pipecat.frames.frames import EndFrame, Frame, LLMContextFrame, StartFrame
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineWorker, WorkerParams
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor, FrameProcessorSetup
 from pipecat.services.llm_service import (
+    FunctionCallFromLLM,
     FunctionCallParams,
-    FunctionCallRegistryItem,
-    FunctionCallRunnerItem,
     LLMService,
 )
 from pipecat.services.settings import LLMSettings
-from pipecat.utils.asyncio.task_manager import TaskManager, TaskManagerParams
+from pipecat.utils.asyncio.task_manager import TaskManager
+from tests.frame_processor_helpers import frame_processor_setup
 
 
 @dataclass
@@ -55,6 +55,30 @@ def _complete_llm_settings() -> LLMSettings:
 class _MockLLMService(LLMService):
     def __init__(self, **kwargs):
         super().__init__(settings=_complete_llm_settings(), **kwargs)
+
+
+async def _set_up(service: LLMService, **pipeline_worker):
+    """Set the service up with a pipeline worker stub holding ``pipeline_worker``."""
+    await service.setup(
+        frame_processor_setup(TaskManager(), pipeline_worker=SimpleNamespace(**pipeline_worker))
+    )
+
+
+async def _call(service: LLMService, function_name: str):
+    """Have the LLM call ``function_name``, and wait until the call is done."""
+    service.broadcast_frame = AsyncMock()  # type: ignore[method-assign]
+    await service.run_function_calls(
+        [
+            FunctionCallFromLLM(
+                function_name=function_name,
+                tool_call_id="call-1",
+                arguments={},
+                context=LLMContext(),
+            )
+        ]
+    )
+    while service.running_function_calls():
+        await asyncio.sleep(0.01)
 
 
 class TestFunctionCallParamsAppResources(unittest.TestCase):
@@ -101,12 +125,32 @@ class TestFunctionCallParamsAppResources(unittest.TestCase):
         self.assertIs(value, resources)
 
 
+class TestLLMServiceFunctionCallReadsWorkerRunner(unittest.IsolatedAsyncioTestCase):
+    async def test_function_call_params_receives_worker_runner(self):
+        """A tool handler reaches the runner without the app wiring it through."""
+        service = _MockLLMService()
+        runner = SimpleNamespace(name="stub-runner")
+        await _set_up(service, app_resources=None, worker_runner=runner)
+
+        captured: dict[str, Any] = {}
+
+        async def handler(params: FunctionCallParams):
+            captured["worker_runner"] = params.worker_runner
+            await params.result_callback({"ok": True})
+
+        service.register_function("lookup", handler)
+        await _call(service, "lookup")
+        await service.cleanup()
+
+        self.assertIs(captured["worker_runner"], runner)
+
+
 class TestLLMServiceFunctionCallReadsAppResources(unittest.IsolatedAsyncioTestCase):
     async def test_function_call_params_receives_app_resources(self):
         service = _MockLLMService()
         resources = _Resources(user_name="John")
         # Stub the pipeline worker with just the bit LLMService reads.
-        service._pipeline_worker = SimpleNamespace(app_resources=resources)  # type: ignore[assignment]
+        await _set_up(service, app_resources=resources, worker_runner=None)
 
         captured: dict[str, Any] = {}
 
@@ -115,21 +159,9 @@ class TestLLMServiceFunctionCallReadsAppResources(unittest.IsolatedAsyncioTestCa
             params.app_resources.db["hit"] = True
             await params.result_callback({"ok": True})
 
-        service._functions["lookup"] = FunctionCallRegistryItem(
-            function_name="lookup",
-            handler=handler,
-            cancel_on_interruption=True,
-        )
-        service.broadcast_frame = AsyncMock()  # type: ignore[method-assign]
-
-        runner_item = FunctionCallRunnerItem(
-            registry_item=service._functions["lookup"],
-            function_name="lookup",
-            tool_call_id="call-1",
-            arguments={},
-            context=LLMContext(),
-        )
-        await service._run_function_call(runner_item)
+        service.register_function("lookup", handler)
+        await _call(service, "lookup")
+        await service.cleanup()
 
         self.assertIs(captured["params"].app_resources, resources)
         self.assertTrue(resources.db["hit"])
@@ -137,28 +169,18 @@ class TestLLMServiceFunctionCallReadsAppResources(unittest.IsolatedAsyncioTestCa
     async def test_direct_function_params_receives_app_resources(self):
         service = _MockLLMService()
         resources = _Resources(user_name="John")
-        service._pipeline_worker = SimpleNamespace(app_resources=resources)  # type: ignore[assignment]
+        await _set_up(service, app_resources=resources, worker_runner=None)
         captured: dict[str, Any] = {}
 
         async def lookup(params: FunctionCallParams):
+            """Look something up."""
             captured["params"] = params
 
-        wrapper = DirectFunctionWrapper(lookup)
-        service._functions[wrapper.name] = FunctionCallRegistryItem(
-            function_name=wrapper.name,
-            handler=wrapper,
-            cancel_on_interruption=True,
-        )
-        service.broadcast_frame = AsyncMock()  # type: ignore[method-assign]
-
-        runner_item = FunctionCallRunnerItem(
-            registry_item=service._functions[wrapper.name],
-            function_name=wrapper.name,
-            tool_call_id="call-1",
-            arguments={},
-            context=LLMContext(),
-        )
-        await service._run_function_call(runner_item)
+        # A direct function in the context's tools is registered as the service syncs them.
+        context = LLMContext(tools=ToolsSchema(standard_tools=[lookup]))
+        await service.process_frame(LLMContextFrame(context), FrameDirection.DOWNSTREAM)
+        await _call(service, "lookup")
+        await service.cleanup()
 
         self.assertIs(captured["params"].app_resources, resources)
 
@@ -167,7 +189,6 @@ class TestLLMServiceFunctionCallReadsAppResources(unittest.IsolatedAsyncioTestCa
         # compatibility with custom FrameProcessors whose ``setup()`` overrides
         # still read it. The field is populated, but reading it warns.
         task_manager = TaskManager()
-        task_manager.setup(TaskManagerParams(loop=asyncio.get_running_loop()))
         resources = _Resources(user_name="John")
 
         # Construction itself does not warn — only reads do.
@@ -183,7 +204,7 @@ class TestLLMServiceFunctionCallReadsAppResources(unittest.IsolatedAsyncioTestCa
         self.assertIs(value, resources)
 
 
-class TestPipelineTaskAppResources(unittest.TestCase):
+class TestPipelineWorkerAppResources(unittest.TestCase):
     def test_getter_returns_constructor_value(self):
         resources = _Resources(user_name="John")
         worker = PipelineWorker(Pipeline([]), app_resources=resources)
@@ -258,7 +279,7 @@ class TestFrameProcessorSetupToolResourcesBackwardsCompat(unittest.IsolatedAsync
 
         await worker.queue_frame(EndFrame())
         with self.assertWarns(DeprecationWarning):
-            await worker.run(WorkerParams(loop=asyncio.get_event_loop()))
+            await worker.run(WorkerParams(task_manager=TaskManager()))
 
         self.assertIs(legacy.captured_tool_resources, resources)
 
@@ -276,7 +297,7 @@ class TestFrameProcessorSetupToolResourcesBackwardsCompat(unittest.IsolatedAsync
 
         await worker.queue_frame(EndFrame())
         with self.assertWarns(DeprecationWarning):
-            await worker.run(WorkerParams(loop=asyncio.get_event_loop()))
+            await worker.run(WorkerParams(task_manager=TaskManager()))
 
         self.assertIs(legacy.captured_tool_resources, resources)
 
@@ -289,14 +310,14 @@ class TestFrameProcessorPipelineTaskAccess(unittest.IsolatedAsyncioTestCase):
         worker = PipelineWorker(pipeline, app_resources=resources)
 
         await worker.queue_frame(EndFrame())
-        await worker.run(WorkerParams(loop=asyncio.get_event_loop()))
+        await worker.run(WorkerParams(task_manager=TaskManager()))
 
         self.assertIs(recorder.observed_task, worker)
         self.assertIs(recorder.observed_app_resources, resources)
 
     def test_pipeline_task_raises_when_not_set_up(self):
         recorder = _RecordingProcessor()
-        with self.assertRaises(Exception):
+        with self.assertRaisesRegex(Exception, "is still not set up"):
             _ = recorder.pipeline_worker
 
 

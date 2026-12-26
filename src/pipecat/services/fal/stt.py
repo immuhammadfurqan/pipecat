@@ -24,8 +24,10 @@ from pipecat.services.settings import STTSettings
 from pipecat.services.stt_latency import FAL_TTFS_P99
 from pipecat.services.stt_service import SegmentedSTTService
 from pipecat.transcriptions.language import Language, resolve_language
+from pipecat.utils.deprecation import deprecated
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.tracing.service_decorators import traced_stt
+from pipecat.utils.types import assert_given
 
 
 def language_to_fal_language(language: Language) -> str:
@@ -161,11 +163,16 @@ class FalSTTService(SegmentedSTTService):
     Settings = FalSTTSettings
     _settings: Settings
 
+    @deprecated(
+        "`FalSTTService.InputParams` is deprecated since 0.0.105 and will be removed in 2.0.0. "
+        "Use `FalSTTService.Settings` instead."
+    )
     class InputParams(BaseModel):
         """Configuration parameters for Fal's Wizper API.
 
         .. deprecated:: 0.0.105
             Use ``settings=FalSTTService.Settings(...)`` instead.
+            Will be removed in 2.0.0.
 
         Parameters:
             language: Language of the audio input. Defaults to English.
@@ -209,6 +216,7 @@ class FalSTTService(SegmentedSTTService):
                 .. deprecated:: 0.0.105
                     Use ``settings=FalSTTService.Settings(...)`` for model/language and
                     direct init parameters for task/chunk_level/version instead.
+                    Will be removed in 2.0.0.
 
             settings: Runtime-updatable settings. When provided alongside deprecated
                 parameters, ``settings`` values take precedence.
@@ -269,6 +277,13 @@ class FalSTTService(SegmentedSTTService):
         """
         return True
 
+    async def cleanup(self):
+        """Close the HTTP session at teardown, unless the caller provided it."""
+        await super().cleanup()
+        if self._owns_session and self._session:
+            await self._session.close()
+            self._session = None
+
     def language_to_service_language(self, language: Language) -> str | None:
         """Convert a Language enum to Fal's service-specific language code.
 
@@ -287,7 +302,7 @@ class FalSTTService(SegmentedSTTService):
         """Handle a transcription result with tracing."""
         await self.stop_processing_metrics()
 
-    async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame, None]:
+    async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame | None, None]:
         """Transcribes an audio segment using Fal's Wizper API.
 
         Args:
@@ -308,8 +323,10 @@ class FalSTTService(SegmentedSTTService):
 
             data_uri = f"data:audio/x-wav;base64,{base64.b64encode(audio).decode()}"
             payload: dict = {"audio_url": data_uri}
-            if self._settings.language is not None:
-                payload["language"] = self._settings.language
+            # A settings update can land while the request is in flight.
+            language = assert_given(self._settings.language)
+            if language is not None:
+                payload["language"] = language
             if self._task is not None:
                 payload["task"] = self._task
             if self._chunk_level is not None:
@@ -335,13 +352,13 @@ class FalSTTService(SegmentedSTTService):
             if response and "text" in response:
                 text = response["text"].strip()
                 if text:  # Only yield non-empty text
-                    await self._handle_transcription(text, True, self._settings.language)
+                    await self._handle_transcription(text, True, language)
                     logger.debug(f"Transcription: [{text}]")
                     yield TranscriptionFrame(
                         text,
                         self._user_id,
                         time_now_iso8601(),
-                        Language(self._settings.language),
+                        self._frame_language(language),
                         result=response,
                     )
 

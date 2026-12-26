@@ -15,12 +15,13 @@ import asyncio
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from loguru import logger
 from pydantic import BaseModel, Field
 
-from pipecat.adapters.services.bedrock_adapter import (
+from pipecat.adapters.llm.base_llm_adapter import LLMContextConversionError
+from pipecat.adapters.llm.services.bedrock_adapter import (
     AWSBedrockLLMAdapter,
     AWSBedrockLLMInvocationParams,
 )
@@ -31,19 +32,30 @@ from pipecat.frames.frames import (
     LLMEnablePromptCachingFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
+    LLMThoughtEndFrame,
+    LLMThoughtStartFrame,
+    LLMThoughtTextFrame,
 )
 from pipecat.metrics.metrics import LLMTokenUsage
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.aws.utils import resolve_credentials
 from pipecat.services.llm_service import LLMService
-from pipecat.services.settings import NOT_GIVEN, LLMSettings, _NotGiven, assert_given
+from pipecat.services.settings import LLMSettings
+from pipecat.utils.deprecation import deprecated
+from pipecat.utils.errors import ErrorCategory
+from pipecat.utils.text.tagged_llm_text_parser import (
+    TaggedLLMTextParsedOutputChunk,
+    TaggedLLMTextParsedOutputChunkKind,
+    TaggedLLMTextParser,
+)
 from pipecat.utils.tracing.service_decorators import traced_llm
+from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given
 
 try:
     import aiobotocore.session
     from botocore.config import Config
-    from botocore.exceptions import ReadTimeoutError
+    from botocore.exceptions import ClientError, ReadTimeoutError
 except ModuleNotFoundError as e:
     logger.error(f"Exception: {e}")
     logger.error(
@@ -59,6 +71,16 @@ class AWSBedrockLLMSettings(LLMSettings):
     Parameters:
         stop_sequences: List of strings that stop generation.
         latency: Performance mode - "standard" or "optimized".
+        effort: How much reasoning the model spends before answering — "low",
+            "medium", "high", "xhigh" or "max". Sent as Converse's
+            ``outputConfig.effort``; only reasoning models accept it, and a model
+            that does not support it rejects the request. See:
+            https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_OutputConfig.html
+        service_tier: Which service tier serves the request — "reserved",
+            "priority", "default" or "flex". Sent as Converse's ``serviceTier.type``;
+            a model that does not offer the tier rejects the request, and omitting
+            it serves the request on the standard tier. See:
+            https://docs.aws.amazon.com/bedrock/latest/userguide/service-tiers-inference.html
         enable_prompt_caching: Whether to enable prompt caching by adding cachePoint
             markers to system prompts and tool definitions. Can reduce TTFT by up to
             85% for multi-turn conversations. See:
@@ -66,10 +88,14 @@ class AWSBedrockLLMSettings(LLMSettings):
         additional_model_request_fields: Additional model-specific parameters.
     """
 
-    stop_sequences: list[str] | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    latency: str | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    enable_prompt_caching: bool | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    additional_model_request_fields: dict[str, Any] | _NotGiven = field(
+    stop_sequences: list[str] | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    latency: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    effort: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    service_tier: Literal["reserved", "priority", "default", "flex"] | str | None | NotGiven = (
+        field(default_factory=lambda: NOT_GIVEN)
+    )
+    enable_prompt_caching: bool | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    additional_model_request_fields: dict[str, Any] | NotGiven = field(
         default_factory=lambda: NOT_GIVEN
     )
 
@@ -88,12 +114,17 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
     # Overriding the default adapter to use the Anthropic one.
     adapter_class = AWSBedrockLLMAdapter
 
+    @deprecated(
+        "`AWSBedrockLLMService.InputParams` is deprecated since 0.0.105 and will be removed in "
+        "2.0.0. Use `AWSBedrockLLMService.Settings` instead."
+    )
     class InputParams(BaseModel):
         """Input parameters for AWS Bedrock LLM service.
 
         .. deprecated:: 0.0.105
             Use ``AWSBedrockLLMService.Settings`` instead. Pass settings directly via the
             ``settings`` parameter of :class:`AWSBedrockLLMService`.
+            Will be removed in 2.0.0.
 
         Parameters:
             max_tokens: Maximum number of tokens to generate.
@@ -134,6 +165,7 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
 
                 .. deprecated:: 0.0.105
                     Use ``settings=AWSBedrockLLMService.Settings(model=...)`` instead.
+                    Will be removed in 2.0.0.
 
             aws_access_key: AWS access key ID. If None, falls back to
                 environment variables and the default botocore credential chain
@@ -146,6 +178,7 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
 
                 .. deprecated:: 0.0.105
                     Use ``settings=AWSBedrockLLMService.Settings(...)`` instead.
+                    Will be removed in 2.0.0.
 
             settings: Runtime-updatable settings for this service.  When both
                 deprecated parameters and *settings* are provided, *settings*
@@ -154,6 +187,7 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
 
                 .. deprecated:: 0.0.105
                     Use ``settings=AWSBedrockLLMService.Settings(stop_sequences=...)`` instead.
+                    Will be removed in 2.0.0.
 
             client_config: Custom botocore client configuration.
             retry_timeout_secs: Request timeout in seconds for retry logic.
@@ -175,6 +209,8 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
             user_turn_completion_config=None,
             stop_sequences=None,
             latency=None,
+            effort=None,
+            service_tier=None,
             enable_prompt_caching=False,
             additional_model_request_fields={},
         )
@@ -218,7 +254,8 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
 
         self._aws_session = aiobotocore.session.get_session()
 
-        # Resolve credentials using the shared chain (explicit → env → botocore).
+        # Explicit or environment keys. Without them, each client takes its
+        # credentials from the session's default chain, which renews them.
         resolved = resolve_credentials(
             aws_access_key_id=aws_access_key,
             aws_secret_access_key=aws_secret_key,
@@ -267,6 +304,7 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
         context: LLMContext,
         max_tokens: int | None = None,
         system_instruction: str | None = None,
+        response_schema: dict[str, Any] | None = None,
     ) -> str | None:
         """Run a one-shot, out-of-band (i.e. out-of-pipeline) inference with the given LLM context.
 
@@ -276,18 +314,23 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
                 overrides the service's default max_tokens setting.
             system_instruction: Optional system instruction to use for this inference.
                 If provided, overrides any system instruction in the context.
+            response_schema: Accepted for interface compatibility. Bedrock's
+                Converse API has no reply schema, so it is not enforced.
 
         Returns:
             The LLM's response as a string, or None if no response is generated.
         """
+        self._check_response_schema(response_schema)
         messages = []
         system = []
         effective_instruction = system_instruction or assert_given(
             self._settings.system_instruction
         )
         adapter = self.get_llm_adapter()
-        params = adapter.get_llm_invocation_params(
-            context, system_instruction=effective_instruction
+        params = await adapter.get_llm_invocation_params(
+            context,
+            system_instruction=effective_instruction,
+            ensure_last_message_is_user=self._should_inject_trailing_user_message(),
         )
         messages = params["messages"]
         system = params["system"]  # [{"text": "system message"}] or None
@@ -308,9 +351,17 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
         if inference_config:
             request_params["inferenceConfig"] = inference_config
 
+        if self._settings.effort:
+            request_params["outputConfig"] = {"effort": self._settings.effort}
+
+        if self._settings.service_tier:
+            request_params["serviceTier"] = {"type": self._settings.service_tier}
+
         if system:
             request_params["system"] = system
 
+        # The aiobotocore client is untyped; its methods are created dynamically.
+        client: Any
         async with self._aws_session.create_client(
             service_name="bedrock-runtime", **self._aws_params
         ) as client:
@@ -349,7 +400,7 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
                     client.converse_stream(**request_params), timeout=self._retry_timeout_secs
                 )
                 return response
-            except (TimeoutError, ReadTimeoutError) as e:
+            except (TimeoutError, ReadTimeoutError):
                 # Retry, this time without a timeout so we get a response
                 logger.debug(f"{self}: Retrying converse_stream due to timeout")
                 response = await client.converse_stream(**request_params)
@@ -373,10 +424,48 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
             }
         }
 
-    def _get_llm_invocation_params(self, context: LLMContext) -> AWSBedrockLLMInvocationParams:
+    # Claude models known to support assistant message prefilling (a request
+    # whose message list ends with an assistant message). Anthropic dropped
+    # prefill support starting with the 4.6-generation models, so this is a
+    # frozen legacy set: any Claude model NOT matching is assumed to reject
+    # prefill and gets a trailing user message injected when needed.
+    _PREFILL_SUPPORTED_PATTERNS = (
+        "claude-2",
+        "claude-instant",
+        "claude-3",
+        "claude-opus-4-0",
+        "claude-opus-4-1",
+        "claude-sonnet-4-0",
+        "claude-sonnet-4-5",
+        "claude-haiku-4-5",
+    )
+
+    def _should_inject_trailing_user_message(self) -> bool:
+        """Whether to fix up requests whose message list ends with an assistant message.
+
+        Claude models without assistant-prefill support reject such requests,
+        so injection is on for any Claude model not known to support prefill.
+        Non-Claude Bedrock models are left untouched. Subclasses with exotic
+        model naming can override ``_PREFILL_SUPPORTED_PATTERNS``.
+
+        Bedrock model identifiers typically look like
+        ``us.anthropic.claude-sonnet-4-6-v1:0`` or
+        ``anthropic.claude-opus-4-6-v1:0``, so patterns are matched as
+        substrings.
+        """
+        model = assert_given(self._settings.model) or ""
+        if "claude" not in model:
+            return False
+        return not any(p in model for p in self._PREFILL_SUPPORTED_PATTERNS)
+
+    async def _get_llm_invocation_params(
+        self, context: LLMContext
+    ) -> AWSBedrockLLMInvocationParams:
         adapter = self.get_llm_adapter()
-        params = adapter.get_llm_invocation_params(
-            context, system_instruction=assert_given(self._settings.system_instruction)
+        params = await adapter.get_llm_invocation_params(
+            context,
+            system_instruction=assert_given(self._settings.system_instruction),
+            ensure_last_message_is_user=self._should_inject_trailing_user_message(),
         )
         return params
 
@@ -391,6 +480,14 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
         use_completion_tokens_estimate = False
 
         using_noop_tool = False
+        # Amazon Nova (v1) models write their reasoning into a text block,
+        # wrapped in <thinking> tags, ahead of a tool call. A response can hold
+        # several such blocks, so each text block is parsed on its own.
+        thinking_parser = TaggedLLMTextParser("<thinking>", "</thinking>")
+        text_index: int | None = None
+        # The content block of the reasoning in progress, and its signature.
+        reasoning_index: int | None = None
+        reasoning_signature: str | None = None
 
         try:
             await self.push_frame(LLMFullResponseStartFrame())
@@ -398,7 +495,7 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
 
             await self.start_ttfb_metrics()
 
-            params_from_context = self._get_llm_invocation_params(context)
+            params_from_context = await self._get_llm_invocation_params(context)
             messages = params_from_context["messages"]
             system = params_from_context["system"]
             tools = params_from_context["tools"]
@@ -439,7 +536,7 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
                 using_noop_tool = True
 
             if tools:
-                tool_config = {"tools": tools}
+                tool_config: dict[str, Any] = {"tools": tools}
 
                 # Only add tool_choice if we have real tools (not just no-op)
                 if not using_noop_tool and tool_choice:
@@ -459,6 +556,12 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
             if self._settings.latency in ["standard", "optimized"]:
                 request_params["performanceConfig"] = {"latency": self._settings.latency}
 
+            if self._settings.effort:
+                request_params["outputConfig"] = {"effort": self._settings.effort}
+
+            if self._settings.service_tier:
+                request_params["serviceTier"] = {"type": self._settings.service_tier}
+
             # Add cache checkpoints to system prompts and tool definitions.
             # This enables prompt caching for providers that support it (e.g.
             # Anthropic Claude on Bedrock), reducing TTFT by up to 85% on
@@ -477,10 +580,7 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
                     if not any("cachePoint" in t for t in tools_list):
                         tools_list.append({"cachePoint": {"type": "default"}})
 
-            # Log request params with messages redacted for logging
-            adapter = self.get_llm_adapter()
-            messages_for_logging = adapter.get_messages_for_logging(context)
-            logger.debug(f"{self}: Generating chat from context {messages_for_logging}")
+            self._log_llm_response(context)
 
             async with self._aws_session.create_client(
                 service_name="bedrock-runtime", **self._aws_params
@@ -488,41 +588,89 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
                 # Call AWS Bedrock with streaming
                 response = await self._create_converse_stream(client, request_params)
 
-                await self.stop_ttfb_metrics()
-
-                # Process the streaming response
-                tool_use_block = None
-                json_accumulator = ""
+                # Process the streaming response. Bedrock emits each tool call as
+                # its own content block, identified by contentBlockIndex, so we key
+                # accumulators by index to capture parallel tool calls instead of
+                # only the last one.
+                tool_use_blocks = {}
+                json_accumulators = {}
 
                 function_calls = []
 
                 async for event in response["stream"]:
+                    # The events that open the stream (messageStart) carry no
+                    # model output, so TTFB ends at the first content block.
+                    if "contentBlockStart" in event or "contentBlockDelta" in event:
+                        await self.stop_ttfb_metrics()
+
                     # Handle text content
                     if "contentBlockDelta" in event:
-                        delta = event["contentBlockDelta"]["delta"]
+                        block = event["contentBlockDelta"]
+                        delta = block["delta"]
                         if "text" in delta:
-                            await self._push_llm_text(delta["text"])
+                            text_index = block["contentBlockIndex"]
+                            await self._push_thinking_chunks(
+                                thinking_parser.parse_next_chunk(delta["text"])
+                            )
                             completion_tokens_estimate += self._estimate_tokens(delta["text"])
                         elif "toolUse" in delta and "input" in delta["toolUse"]:
                             # Handle partial JSON for tool use
-                            json_accumulator += delta["toolUse"]["input"]
+                            index = block["contentBlockIndex"]
+                            json_accumulators[index] = (
+                                json_accumulators.get(index, "") + delta["toolUse"]["input"]
+                            )
                             completion_tokens_estimate += self._estimate_tokens(
                                 delta["toolUse"]["input"]
                             )
+                        elif "reasoningContent" in delta:
+                            reasoning = delta["reasoningContent"]
+                            if reasoning_index is None and (
+                                "text" in reasoning or "signature" in reasoning
+                            ):
+                                reasoning_index = block["contentBlockIndex"]
+                                await self.push_frame(
+                                    LLMThoughtStartFrame(
+                                        append_to_context=True,
+                                        llm=self.get_llm_adapter().id_for_llm_specific_messages,
+                                    )
+                                )
+                            if "text" in reasoning:
+                                await self.push_frame(LLMThoughtTextFrame(reasoning["text"]))
+                                completion_tokens_estimate += self._estimate_tokens(
+                                    reasoning["text"]
+                                )
+                            elif "signature" in reasoning:
+                                reasoning_signature = reasoning["signature"]
 
                     # Handle tool use start
                     elif "contentBlockStart" in event:
-                        content_block_start = event["contentBlockStart"]["start"]
+                        block = event["contentBlockStart"]
+                        content_block_start = block["start"]
                         if "toolUse" in content_block_start:
-                            tool_use_block = {
+                            # A turn that only calls tools produces no answer text,
+                            # so the call itself is what the caller gets and TTFAT
+                            # ends here rather than going unmeasured.
+                            await self.stop_ttfat_metrics()
+                            index = block["contentBlockIndex"]
+                            tool_use_blocks[index] = {
                                 "id": content_block_start["toolUse"].get("toolUseId", ""),
                                 "name": content_block_start["toolUse"].get("name", ""),
                             }
-                            json_accumulator = ""
+                            json_accumulators[index] = ""
 
-                    # Handle message completion with tool use
-                    elif "messageStop" in event and "stopReason" in event["messageStop"]:
-                        if event["messageStop"]["stopReason"] == "tool_use" and tool_use_block:
+                    # Handle tool use completion
+                    elif "contentBlockStop" in event:
+                        index = event["contentBlockStop"]["contentBlockIndex"]
+                        if index == text_index:
+                            await self._push_thinking_chunks(thinking_parser.flush())
+                            text_index = None
+                        if index == reasoning_index:
+                            await self.push_frame(LLMThoughtEndFrame(signature=reasoning_signature))
+                            reasoning_index = None
+                            reasoning_signature = None
+                        tool_use_block = tool_use_blocks.pop(index, None)
+                        if tool_use_block:
+                            json_accumulator = json_accumulators.pop(index, "")
                             try:
                                 arguments = json.loads(json_accumulator) if json_accumulator else {}
 
@@ -549,6 +697,8 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
                         cache_read_input_tokens += usage.get("cacheReadInputTokens", 0)
                         cache_creation_input_tokens += usage.get("cacheWriteInputTokens", 0)
 
+                await self._push_thinking_chunks(thinking_parser.flush())
+
             await self.run_function_calls(function_calls)
         except asyncio.CancelledError:
             # If we're interrupted, we won't get a complete usage report. So set our flag to use the
@@ -558,9 +708,47 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
             raise
         except (TimeoutError, ReadTimeoutError):
             await self._call_event_handler("on_completion_timeout")
+        except LLMContextConversionError as e:
+            await self.push_error(error_msg=str(e), exception=e)
+            # A conversion failure (e.g. an unsupported file MIME type, corrupt
+            # base64 data) can't reach the API at all, but is just as much
+            # evidence of an invalid file as a rejection from Bedrock itself, so
+            # it gets the same best-effort cleanup.
+            context.remove_invalid_file_message()
+        except ClientError as e:
+            # botocore uses a single exception class for the whole 4xx/5xx
+            # range, so check the error code directly rather than the status
+            # code: ValidationException (bad document name, unsupported
+            # format, etc.) is grounds to remove a pending file message on a
+            # best-effort basis, but AccessDeniedException, ThrottlingException,
+            # and the rest say nothing about whether our request (or its
+            # file) was bad, and removing the file there would discard it
+            # for no benefit. When a message is removed as a result of this
+            # error, the fault lay in application-supplied content and the
+            # context is repaired, so the error is pushed as APPLICATION
+            # instead of letting the rejection classify as permanent and cost
+            # the service its usability.
+            # Compared case-insensitively: an up-front request rejection
+            # reports ValidationException, but a rejection arriving mid-stream
+            # (an EventStreamError, e.g. the model refusing a file's content)
+            # reports the event stream's modeled code, validationException.
+            error_code = e.response.get("Error", {}).get("Code") or ""
+            removed = (
+                error_code.lower() == "validationexception"
+                and context.remove_invalid_file_message()
+            )
+            await self.push_error(
+                error_msg=f"Unknown error occurred: {e}",
+                exception=e,
+                category=ErrorCategory.APPLICATION if removed else None,
+            )
         except Exception as e:
             await self.push_error(error_msg=f"Unknown error occurred: {e}", exception=e)
         finally:
+            # Closes a thought left open by an interrupted or failed stream.
+            await self._push_thinking_chunks(thinking_parser.reset())
+            if reasoning_index is not None:
+                await self.push_frame(LLMThoughtEndFrame())
             await self.stop_processing_metrics()
             await self.push_frame(LLMFullResponseEndFrame())
             comp_tokens = (
@@ -595,6 +783,18 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
     def _estimate_tokens(self, text: str) -> int:
         return int(len(re.split(r"[^\w]+", text)) * 1.3)
 
+    async def _push_thinking_chunks(self, chunks: list[TaggedLLMTextParsedOutputChunk]):
+        """Push text as LLM text and leading ``<thinking>`` content as thoughts."""
+        for chunk in chunks:
+            if chunk.kind == TaggedLLMTextParsedOutputChunkKind.TEXT:
+                await self._push_llm_text(chunk.text)
+            elif chunk.kind == TaggedLLMTextParsedOutputChunkKind.THOUGHT_START:
+                await self.push_frame(LLMThoughtStartFrame())
+            elif chunk.kind == TaggedLLMTextParsedOutputChunkKind.THOUGHT_TEXT:
+                await self.push_frame(LLMThoughtTextFrame(chunk.text))
+            elif chunk.kind == TaggedLLMTextParsedOutputChunkKind.THOUGHT_END:
+                await self.push_frame(LLMThoughtEndFrame())
+
     async def _report_usage_metrics(
         self,
         prompt_tokens: int,
@@ -602,11 +802,25 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
         cache_read_input_tokens: int,
         cache_creation_input_tokens: int,
     ):
-        if prompt_tokens or completion_tokens:
+        if (
+            prompt_tokens
+            or completion_tokens
+            or cache_read_input_tokens
+            or cache_creation_input_tokens
+        ):
             tokens = LLMTokenUsage(
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
-                total_tokens=prompt_tokens + completion_tokens,
+                # Bedrock reports inputTokens net of the cache, so the cached
+                # tokens are added back. The provider's own totalTokens is unused
+                # because an interrupted turn reports an estimated completion
+                # count, which the total has to agree with.
+                total_tokens=(
+                    prompt_tokens
+                    + cache_creation_input_tokens
+                    + cache_read_input_tokens
+                    + completion_tokens
+                ),
                 cache_read_input_tokens=cache_read_input_tokens,
                 cache_creation_input_tokens=cache_creation_input_tokens,
             )

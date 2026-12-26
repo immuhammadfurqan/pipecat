@@ -31,17 +31,16 @@ import os
 from dotenv import load_dotenv
 from loguru import logger
 
-from pipecat.adapters.schemas.direct_function import tool_options
-from pipecat.audio.vad.silero import SileroVADAnalyzer
+from pipecat.adapters.llm.schemas.direct_function import tool_options
 from pipecat.bus import BusJobRequestMessage
 from pipecat.frames.frames import LLMMessagesAppendFrame, LLMRunFrame
+from pipecat.pipeline.job_context import JobGroupParams
 from pipecat.pipeline.pipeline import Pipeline
-from pipecat.pipeline.worker import PipelineParams, PipelineWorker
+from pipecat.pipeline.worker import PipelineWorker, ProcessorUnusablePolicy
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
     AssistantTurnStoppedMessage,
     LLMContextAggregatorPair,
-    LLMUserAggregatorParams,
 )
 from pipecat.runner.types import RunnerArguments
 from pipecat.runner.utils import create_transport
@@ -49,9 +48,7 @@ from pipecat.services.cartesia.tts import CartesiaTTSService
 from pipecat.services.deepgram.stt import DeepgramSTTService
 from pipecat.services.llm_service import FunctionCallParams
 from pipecat.services.openai.llm import OpenAILLMService
-from pipecat.transports.base_transport import BaseTransport, TransportParams
-from pipecat.transports.daily.transport import DailyParams
-from pipecat.transports.websocket.server import WebsocketServerParams
+from pipecat.transports.base_transport import BaseTransport
 from pipecat.workers.llm import LLMContextWorker
 from pipecat.workers.runner import WorkerRunner
 
@@ -70,21 +67,6 @@ ROLE_PROMPTS = {
     "analyst": (
         "You provide a BALANCED, NEUTRAL analysis. Weigh both sides objectively "
         "and highlight the key trade-offs. Be concise, just 2-3 sentences."
-    ),
-}
-
-transport_params = {
-    "eval": lambda: WebsocketServerParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "daily": lambda: DailyParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "webrtc": lambda: TransportParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
     ),
 }
 
@@ -128,7 +110,9 @@ class DebateWorker(LLMContextWorker):
         self._current_job_id = message.job_id
         await self.queue_frame(
             LLMMessagesAppendFrame(
-                messages=[{"role": "developer", "content": f"Topic: {message.payload['topic']}"}],
+                messages=[
+                    {"role": "developer", "content": f"Topic: {(message.payload or {})['topic']}"}
+                ],
                 run_llm=True,
             )
         )
@@ -143,7 +127,7 @@ async def debate(params: FunctionCallParams, topic: str):
     """
     logger.info(f"Starting debate on '{topic}'")
     async with params.pipeline_worker.job_group(
-        *ROLE_PROMPTS, payload={"topic": topic}, timeout=30
+        *ROLE_PROMPTS, params=JobGroupParams(payload={"topic": topic}, timeout=30)
     ) as tg:
         pass
     result = "\n\n".join(f"{r['role'].upper()}: {r['text']}" for r in tg.responses.values())
@@ -153,8 +137,6 @@ async def debate(params: FunctionCallParams, topic: str):
 
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     logger.info("Starting parallel-debate bot")
-
-    runner = WorkerRunner(handle_sigint=runner_args.handle_sigint)
 
     stt = DeepgramSTTService(api_key=os.environ["DEEPGRAM_API_KEY"])
     tts = CartesiaTTSService(
@@ -177,10 +159,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     )
 
     context = LLMContext(tools=[debate])
-    aggregators = LLMContextAggregatorPair(
-        context,
-        user_params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer()),
-    )
+    aggregators = LLMContextAggregatorPair(context)
 
     pipeline = Pipeline(
         [
@@ -197,11 +176,17 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     worker = PipelineWorker(
         pipeline,
         name="parallel-debate",
-        params=PipelineParams(
-            enable_metrics=True,
-            enable_usage_metrics=True,
-        ),
         idle_timeout_secs=runner_args.pipeline_idle_timeout_secs,
+        processor_unusable_policy=ProcessorUnusablePolicy.END,
+    )
+
+    runner = WorkerRunner(handle_sigint=runner_args.handle_sigint)
+
+    await runner.add_workers(
+        DebateWorker("advocate"),
+        DebateWorker("critic"),
+        DebateWorker("analyst"),
+        worker,
     )
 
     @transport.event_handler("on_client_connected")
@@ -223,19 +208,12 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         logger.info("Client disconnected")
         await runner.cancel()
 
-    await runner.add_workers(
-        DebateWorker("advocate"),
-        DebateWorker("critic"),
-        DebateWorker("analyst"),
-        worker,
-    )
-
     await runner.run()
 
 
 async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat Cloud."""
-    transport = await create_transport(runner_args, transport_params)
+    transport = await create_transport(runner_args)
     await run_bot(transport, runner_args)
 
 

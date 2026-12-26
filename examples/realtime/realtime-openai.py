@@ -15,7 +15,7 @@ from loguru import logger
 from pipecat.frames.frames import LLMRunFrame, LLMSetToolsFrame
 from pipecat.observers.loggers.transcription_log_observer import TranscriptionLogObserver
 from pipecat.pipeline.pipeline import Pipeline
-from pipecat.pipeline.worker import PipelineParams, PipelineWorker
+from pipecat.pipeline.worker import PipelineWorker, ProcessorUnusablePolicy
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
     AssistantTurnStoppedMessage,
@@ -35,10 +35,7 @@ from pipecat.services.openai.realtime.events import (
     SessionProperties,
 )
 from pipecat.services.openai.realtime.llm import OpenAIRealtimeLLMService
-from pipecat.transports.base_transport import BaseTransport, TransportParams
-from pipecat.transports.daily.transport import DailyParams
-from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
-from pipecat.transports.websocket.server import WebsocketServerParams
+from pipecat.transports.base_transport import BaseTransport
 from pipecat.turns.user_stop import BaseUserTurnStopStrategy
 from pipecat.workers.runner import WorkerRunner
 
@@ -85,30 +82,8 @@ async def get_restaurant_recommendation(params: FunctionCallParams, location: st
     await params.result_callback({"name": "The Golden Dragon"})
 
 
-# We use lambdas to defer transport parameter creation until the transport
-# type is selected at runtime.
-transport_params = {
-    "eval": lambda: WebsocketServerParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "daily": lambda: DailyParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "twilio": lambda: FastAPIWebsocketParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "webrtc": lambda: TransportParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-}
-
-
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
-    logger.info(f"Starting bot")
+    logger.info("Starting bot")
 
     llm = OpenAIRealtimeLLMService(
         api_key=os.environ["OPENAI_API_KEY"],
@@ -139,17 +114,11 @@ Remember, your responses should be short. Just one or two sentences, usually. Re
                         noise_reduction=InputAudioNoiseReduction(type="near_field"),
                     )
                 ),
-                # In this example we provide tools through the context, but you could
-                # alternatively provide them here.
+                # you could choose to pass tools here rather than via context
                 # tools=[get_current_weather, get_restaurant_recommendation],
             ),
         ),
     )
-
-    # Direct functions listed in the context are registered with the LLM
-    # automatically — no separate register_function() call needed. get_news is
-    # not advertised initially; its handler is registered automatically when it's
-    # added at runtime via the LLMSetToolsFrame below.
 
     # Create a standard OpenAI LLM context object using the normal messages format. The
     # OpenAIRealtimeLLMService will convert this internally to messages that the
@@ -159,16 +128,12 @@ Remember, your responses should be short. Just one or two sentences, usually. Re
         [get_current_weather, get_restaurant_recommendation],
     )
 
-    user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
-        context,
-        # OpenAI Realtime drives the conversation server-side and emits its
-        # own UserStarted/StoppedSpeakingFrame from server VAD events, so
-        # local VAD on the aggregator is unnecessary. realtime_service_mode
-        # decouples context writes from turn frames and transcript-bound
-        # turn-end. See `realtime-openai-locally-driven-turns.py` for the
-        # variant that disables server VAD and drives turn detection locally.
-        realtime_service_mode=True,
-    )
+    # OpenAI Realtime drives the conversation server-side and emits its own
+    # UserStarted/StoppedSpeakingFrame from server VAD events, so local VAD on
+    # the aggregator is unnecessary and realtime-service mode is auto-detected.
+    # See `realtime-openai-locally-driven-turns.py` for the variant that
+    # disables server VAD and drives turn detection locally.
+    user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
 
     pipeline = Pipeline(
         [
@@ -182,23 +147,24 @@ Remember, your responses should be short. Just one or two sentences, usually. Re
 
     worker = PipelineWorker(
         pipeline,
-        params=PipelineParams(
-            enable_metrics=True,
-            enable_usage_metrics=True,
-        ),
         idle_timeout_secs=runner_args.pipeline_idle_timeout_secs,
         observers=[TranscriptionLogObserver()],
+        processor_unusable_policy=ProcessorUnusablePolicy.END,
     )
+
+    runner = WorkerRunner(handle_sigint=runner_args.handle_sigint)
+
+    await runner.add_workers(worker)
 
     @transport.event_handler("on_client_connected")
     async def on_client_connected(transport, client):
-        logger.info(f"Client connected")
+        logger.info("Client connected")
         # Kick off the conversation.
         await worker.queue_frames([LLMRunFrame()])
 
         # Add a new tool at runtime after a delay.
         await asyncio.sleep(15)
-        logger.info(f"Adding tools")
+        logger.info("Adding tools")
         await worker.queue_frames(
             [LLMSetToolsFrame(tools=[get_current_weather, get_restaurant_recommendation, get_news])]
         )
@@ -225,7 +191,7 @@ Remember, your responses should be short. Just one or two sentences, usually. Re
         # )
 
         # Reasoning effort can be changed at runtime too. Only
-        # reasoning-capable Realtime models (e.g. gpt-realtime-2) support this.
+        # reasoning-capable Realtime models (e.g. gpt-realtime-2.1) support this.
         # await worker.queue_frames(
         #     [
         #         LLMUpdateSettingsFrame(
@@ -240,8 +206,8 @@ Remember, your responses should be short. Just one or two sentences, usually. Re
 
     @transport.event_handler("on_client_disconnected")
     async def on_client_disconnected(transport, client):
-        logger.info(f"Client disconnected")
-        await worker.cancel()
+        logger.info("Client disconnected")
+        await runner.cancel()
 
     # Subscribe to user turn lifecycle events. OpenAI Realtime emits its
     # own user-turn frames from server VAD, so on_user_turn_stopped fires
@@ -271,15 +237,12 @@ Remember, your responses should be short. Just one or two sentences, usually. Re
         line = f"{timestamp}assistant: {message.content}"
         logger.info(f"Transcript: {line}")
 
-    runner = WorkerRunner(handle_sigint=runner_args.handle_sigint)
-
-    await runner.add_workers(worker)
     await runner.run()
 
 
 async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat Cloud."""
-    transport = await create_transport(runner_args, transport_params)
+    transport = await create_transport(runner_args)
     await run_bot(transport, runner_args)
 
 

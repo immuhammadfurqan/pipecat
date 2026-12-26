@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""Tests for `pc init <target>` in-place scaffolding (e.g. `pc init .`)."""
+"""Tests for `pipecat init <target>` in-place scaffolding (e.g. `pipecat init .`)."""
 
 from typer.testing import CliRunner
 
@@ -30,7 +30,7 @@ SERVICE_FLAGS = [
 
 
 def test_init_in_place_writes_into_target_dir(tmp_path):
-    """`pc init <dir> --name ...` scaffolds directly into <dir>, no subfolder."""
+    """`pipecat init <dir> ...` scaffolds directly into <dir>, no subfolder."""
     result = runner.invoke(app, ["init", str(tmp_path), "--name", "demo", *SERVICE_FLAGS])
     assert result.exit_code == 0, result.output
 
@@ -38,6 +38,16 @@ def test_init_in_place_writes_into_target_dir(tmp_path):
     assert (tmp_path / "README.md").exists()
     # Not nested under the project name.
     assert not (tmp_path / "demo").exists()
+
+
+def test_init_in_place_also_writes_agent_guide(tmp_path):
+    """Non-interactive `init` sets the scaffold up for coding agents: AGENTS.md."""
+    result = runner.invoke(app, ["init", str(tmp_path), *SERVICE_FLAGS])
+    assert result.exit_code == 0, result.output
+
+    assert (tmp_path / "server" / "bot.py").exists()
+    assert (tmp_path / "AGENTS.md").exists()
+    assert not (tmp_path / "CLAUDE.md").exists()
 
 
 def test_init_in_place_derives_name_from_dir(tmp_path):
@@ -61,6 +71,31 @@ def test_init_in_place_preserves_claude_md(tmp_path):
     assert (tmp_path / "server" / "bot.py").exists()
 
 
+def test_init_in_place_over_agent_guide(tmp_path):
+    """Scaffold in place into a dir that already holds an AGENTS.md.
+
+    Preserve-by-default: the existing guide is kept as-is, and the bot is scaffolded
+    alongside it (refresh the guide explicitly with --overwrite-guide).
+    """
+    (tmp_path / "AGENTS.md").write_text("# my guide", encoding="utf-8")
+    (tmp_path / "CLAUDE.md").write_text("@AGENTS.md", encoding="utf-8")
+    result = runner.invoke(app, ["init", str(tmp_path), "--name", "demo", *SERVICE_FLAGS])
+    assert result.exit_code == 0, result.output
+
+    assert (tmp_path / "server" / "bot.py").exists()
+    # Existing files survive untouched.
+    assert (tmp_path / "AGENTS.md").read_text(encoding="utf-8") == "# my guide"
+    assert (tmp_path / "CLAUDE.md").read_text(encoding="utf-8") == "@AGENTS.md"
+
+
+def test_next_steps_quote_the_project_path(tmp_path, monkeypatch):
+    """The "go to your project" command survives a path with a space when pasted."""
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(app, ["init", "my bot", *SERVICE_FLAGS])
+    assert result.exit_code == 0, result.output
+    assert "cd 'my bot'" in result.output
+
+
 def test_init_in_place_aborts_on_existing_project(tmp_path):
     """Refuses to clobber a directory that already contains a project."""
     (tmp_path / "server").mkdir()
@@ -69,27 +104,16 @@ def test_init_in_place_aborts_on_existing_project(tmp_path):
     assert "already exists" in result.output
 
 
-def test_init_target_and_output_are_mutually_exclusive(tmp_path):
-    """Passing both a positional target and -o is an error."""
-    result = runner.invoke(
-        app, ["init", str(tmp_path), "-o", str(tmp_path), "--name", "demo", *SERVICE_FLAGS]
-    )
+def test_invalid_scaffold_flags_write_nothing(tmp_path):
+    """An incomplete scaffold invocation fails before writing — no half-initialized dir.
+
+    The config is validated before the guide is written, so a bad invocation leaves the
+    directory untouched rather than dropping AGENTS.md and then erroring.
+    """
+    # --bot-type with no transport/mode/services is invalid.
+    result = runner.invoke(app, ["init", str(tmp_path), "--bot-type", "web"])
     assert result.exit_code == 1
-    assert "not both" in result.output
-
-
-def test_init_no_positional_still_nests(tmp_path):
-    """Non-breaking: without a positional target, the project nests under <name>."""
-    result = runner.invoke(
-        app, ["init", "--name", "nested-bot", "-o", str(tmp_path), *SERVICE_FLAGS]
-    )
-    assert result.exit_code == 0, result.output
-
-    assert (tmp_path / "nested-bot" / "server" / "bot.py").exists()
-
-
-def test_init_quickstart_still_works(tmp_path):
-    """Non-breaking: `pc init quickstart -o DIR` still routes to quickstart."""
-    result = runner.invoke(app, ["init", "quickstart", "-o", str(tmp_path)])
-    assert result.exit_code == 0, result.output
-    assert (tmp_path / "pipecat-quickstart" / "server" / "bot.py").exists()
+    assert "validation failed" in result.output.lower()
+    assert not (tmp_path / "AGENTS.md").exists()
+    assert not (tmp_path / "CLAUDE.md").exists()
+    assert not (tmp_path / "server").exists()

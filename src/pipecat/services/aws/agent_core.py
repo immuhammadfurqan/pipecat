@@ -142,7 +142,8 @@ class AWSAgentCoreProcessor(FrameProcessor):
         self._agentArn = agentArn
         self._aws_session = aiobotocore.session.get_session()
 
-        # Resolve credentials using the shared chain (explicit → env → botocore).
+        # Explicit or environment keys. Without them, each client takes its
+        # credentials from the session's default chain, which renews them.
         self._aws_params = resolve_credentials(
             aws_access_key_id=aws_access_key,
             aws_secret_access_key=aws_secret_key,
@@ -188,6 +189,13 @@ class AWSAgentCoreProcessor(FrameProcessor):
 
         # Schedule closing the output response after timeout
         self._close_task = self.create_task(self._close_output_response_after_timeout())
+
+    async def cleanup(self):
+        """Release resources held by this processor."""
+        await super().cleanup()
+        if self._close_task:
+            await self.cancel_task(self._close_task)
+            self._close_task = None
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         """Process incoming frames and handle LLM message frames.

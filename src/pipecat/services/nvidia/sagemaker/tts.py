@@ -22,13 +22,16 @@ from pipecat.frames.frames import (
     ErrorFrame,
     Frame,
     InterruptionFrame,
-    StartFrame,
     TTSAudioRawFrame,
 )
-from pipecat.processors.frame_processor import FrameDirection
-from pipecat.services.aws.sagemaker.bidi_client import SageMakerBidiClient
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
+from pipecat.services.aws.sagemaker.bidi_client import (
+    SageMakerBidiClient,
+    classify_sagemaker_bidi_error,
+)
 from pipecat.services.settings import TTSSettings
 from pipecat.services.tts_service import InterruptibleTTSService, TTSService
+from pipecat.utils.errors import ErrorCategory
 from pipecat.utils.tracing.service_decorators import traced_tts
 
 
@@ -113,13 +116,13 @@ class NvidiaSageMakerHTTPTTSService(TTSService):
 
     # ── Lifecycle ─────────────────────────────────────────────────────────────
 
-    async def start(self, frame: StartFrame):
-        """Start the TTS service and create the SageMaker client.
+    async def setup(self, setup: FrameProcessorSetup):
+        """Set up the service.
 
         Args:
-            frame: The start frame containing initialization parameters.
+            setup: Configuration object containing setup parameters.
         """
-        await super().start(frame)
+        await super().setup(setup)
         session = aiobotocore.session.get_session()
         self._client_ctx = session.create_client(  # pyright: ignore[reportGeneralTypeIssues]
             "sagemaker-runtime",
@@ -129,6 +132,11 @@ class NvidiaSageMakerHTTPTTSService(TTSService):
         )
         self._client = await self._client_ctx.__aenter__()
         logger.debug(f"{self}: connected to SageMaker endpoint '{self._endpoint_name}'")
+
+    async def cleanup(self):
+        """Release the SageMaker client at teardown."""
+        await super().cleanup()
+        await self._close_client()
 
     async def _close_client(self):
         if self._client_ctx is not None:
@@ -170,8 +178,6 @@ class NvidiaSageMakerHTTPTTSService(TTSService):
         Yields:
             :class:`TTSAudioRawFrame` chunks of signed 16-bit mono PCM.
         """
-        logger.debug(f"{self}: Generating TTS [{text}]")
-
         text = text.strip()
         if not text or not any(c.isalnum() for c in text):
             return
@@ -239,6 +245,10 @@ class NvidiaSageMakerTTSService(InterruptibleTTSService):
 
     Settings = NvidiaSageMakerTTSSettings
 
+    def _classify_error(self, exception: Exception) -> ErrorCategory | None:
+        """Classify SageMaker session failures, which carry no HTTP status attribute."""
+        return classify_sagemaker_bidi_error(exception)
+
     def __init__(
         self,
         *,
@@ -294,40 +304,29 @@ class NvidiaSageMakerTTSService(InterruptibleTTSService):
 
     # ── Lifecycle ─────────────────────────────────────────────────────────────
 
-    async def start(self, frame: StartFrame):
-        """Start the TTS service and connect to the SageMaker endpoint.
+    async def setup(self, setup: FrameProcessorSetup):
+        """Set up the service and connect.
 
         Args:
-            frame: The start frame containing initialization parameters.
+            setup: Configuration object containing setup parameters.
         """
-        await super().start(frame)
+        await super().setup(setup)
         await self._connect()
 
-    async def stop(self, frame: EndFrame):
-        """Stop the TTS service and disconnect from the SageMaker endpoint.
-
-        Args:
-            frame: The end frame.
-        """
-        await super().stop(frame)
-        await self._disconnect()
-
-    async def cancel(self, frame: CancelFrame):
-        """Cancel the TTS service and disconnect from the SageMaker endpoint.
-
-        Args:
-            frame: The cancel frame.
-        """
-        await super().cancel(frame)
-        await self._disconnect()
+    # Teardown is handled by the base WebsocketTTSService, whose stop/cancel/
+    # cleanup all route through self._disconnect() (which cancels the receive
+    # task and closes the bidi-stream session).
 
     # ── Connection management (WebsocketService abstract interface) ────────────
+
+    def _connection_open(self) -> bool:
+        return self._client is not None and self._client.is_active
 
     async def _connect(self):
         await super()._connect()
         await self._connect_websocket()
-        if self._client and self._client.is_active and not self._receive_task:
-            self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
+        if self._connection_open():
+            self._start_receive_task()
 
     async def _disconnect(self):
         await super()._disconnect()
@@ -355,8 +354,8 @@ class NvidiaSageMakerTTSService(InterruptibleTTSService):
             logger.debug(f"{self}: connected")
             await self._call_event_handler("on_connected")
         except Exception as e:
-            logger.error(f"{self}: connection error: {e}")
             self._client = None
+            await self.push_error(error_msg=f"Unknown error occurred: {e}", exception=e)
             await self._call_event_handler("on_connection_error", f"{e}")
 
     async def _disconnect_websocket(self):
@@ -386,7 +385,13 @@ class NvidiaSageMakerTTSService(InterruptibleTTSService):
 
     async def _handle_interruption(self, frame: InterruptionFrame, direction: FrameDirection):
         self._reset_audio_buffer()
-        if self._bot_speaking and self._client:
+        # _disconnecting stays set until the base class reconnects, which it does
+        # only for a settled connection.
+        if (
+            (self._bot_speaking or self._tts_started)
+            and self._client
+            and self._connection_settled()
+        ):
             logger.debug(
                 f"{self}: interruption detected, sending input_text.done and waiting for speech.completed"
             )
@@ -413,14 +418,13 @@ class NvidiaSageMakerTTSService(InterruptibleTTSService):
                 return
             self._playback_started = True
 
-        await self.push_frame(
-            TTSAudioRawFrame(
-                audio=self._audio_buffer,
-                sample_rate=self.sample_rate,
-                num_channels=1,
-                context_id=context_id,
-            )
+        frame = TTSAudioRawFrame(
+            audio=self._audio_buffer,
+            sample_rate=self.sample_rate,
+            num_channels=1,
+            context_id=context_id,
         )
+        await self.append_to_audio_context(context_id, frame)
         self._audio_buffer = b""
 
     async def _receive_messages(self):
@@ -494,19 +498,18 @@ class NvidiaSageMakerTTSService(InterruptibleTTSService):
     @traced_tts
     async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame | None, None]:
         """Send text to NIM; audio arrives asynchronously via _receive_messages."""
-        logger.debug(f"{self}: Generating TTS [{text}]")
-
         text = text.strip()
         if not text or not any(c.isalnum() for c in text):
             return
 
         try:
-            if not self._client or not self._client.is_active:
-                await self._connect()
+            client = self._client
+            if not client or not client.is_active:
+                yield ErrorFrame(error=f"{self} is not connected")
+                return
 
-            assert self._client is not None
-            await self._client.send_json({"type": "input_text.append", "text": text})
-            await self._client.send_json({"type": "input_text.commit"})
+            await client.send_json({"type": "input_text.append", "text": text})
+            await client.send_json({"type": "input_text.commit"})
             await self.start_tts_usage_metrics(text)
             yield None
         except Exception as e:

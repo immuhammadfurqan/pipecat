@@ -26,7 +26,6 @@ from pydantic import BaseModel
 from pipecat.frames.frames import (
     AudioRawFrame,
     ImageRawFrame,
-    StartFrame,
 )
 from pipecat.processors.frame_processor import FrameProcessorSetup
 from pipecat.services.heygen.api_interactive_avatar import HeyGenApi, NewSessionRequest
@@ -34,9 +33,11 @@ from pipecat.services.heygen.api_liveavatar import (
     LiveAvatarApi,
     LiveAvatarNewSessionRequest,
 )
-from pipecat.services.heygen.base_api import StandardSessionResponse
+from pipecat.services.heygen.base_api import BaseAvatarApi, StandardSessionResponse
 from pipecat.transports.base_transport import TransportParams
 from pipecat.utils.asyncio.task_manager import BaseTaskManager
+from pipecat.utils.security.redaction import redact_secrets
+from pipecat.utils.shared import acquires, releases
 
 try:
     from livekit import rtc
@@ -120,14 +121,14 @@ class HeyGenClient:
                 session_request, LiveAvatarNewSessionRequest
             ):
                 logger.warning(
-                    f"Service type is LIVE_AVATAR but session_request is not SessionTokenRequest. Ignoring session_request."
+                    "Service type is LIVE_AVATAR but session_request is not SessionTokenRequest. Ignoring session_request."
                 )
                 session_request = None
             elif service_type == ServiceType.INTERACTIVE_AVATAR and not isinstance(
                 session_request, NewSessionRequest
             ):
                 logger.warning(
-                    f"Service type is INTERACTIVE_AVATAR but session_request is not NewSessionRequest. Ignoring session_request."
+                    "Service type is INTERACTIVE_AVATAR but session_request is not NewSessionRequest. Ignoring session_request."
                 )
                 session_request = None
 
@@ -144,6 +145,7 @@ class HeyGenClient:
                 )
 
         # Initialize API based on service type
+        self._api: BaseAvatarApi
         if self._service_type == ServiceType.INTERACTIVE_AVATAR:
             self._api = HeyGenApi(api_key, session=session)
         else:
@@ -151,6 +153,8 @@ class HeyGenClient:
 
         self._heyGen_session: StandardSessionResponse | None = None
         self._websocket = None
+        self._receive_task = None
+        self._livekit_room = None
         self._task_manager: BaseTaskManager | None = None
         self._params = params
         self._in_sample_rate = 0
@@ -166,31 +170,31 @@ class HeyGenClient:
         self._audio_task = None
         self._video_frame_callback = None
         self._audio_frame_callback = None
-        # write_audio_frame() is called quickly, as soon as we get audio
+        # write_frame() is called quickly, as soon as we get audio
         # (e.g. from the TTS), and since this is just a network connection we
         # would be sending it to quickly. Instead, we want to block to emulate
         # an audio device, this is what the send interval is. It will be
-        # computed on StartFrame.
+        # computed during setup.
         self._next_send_time = 0
         self._audio_seconds_sent = 0.0
         self._transport_ready = False
-        # HeyGen enforces a protection mechanism that will automatically disconnect the avatar if a user does not join within 5 minutes,
+        # HeyGen enforces a protection mechanism that will automatically
+        # disconnect the avatar if a user does not join within 5 minutes,
         # regardless of whether the Pipecat agent remains present in the room.
-        # To prevent unexpected disconnections in HeyGenVideoService, we ensure that a user connection is established using the user's token.
-        # This keeps the avatar session active and avoids forced logouts due to inactivity from the user side.
+        # To prevent unexpected disconnections in HeyGenVideoService, we ensure
+        # that a user connection is established using the user's token.  This
+        # keeps the avatar session active and avoids forced logouts due to
+        # inactivity from the user side.
         self._connect_as_user = connect_as_user
 
     async def _initialize(self):
         self._heyGen_session = await self._api.new_session(self._session_request)
         logger.debug(f"HeyGen sessionId: {self._heyGen_session.session_id}")
-        logger.debug(f"HeyGen realtime_endpoint: {self._heyGen_session.ws_url}")
+        logger.debug(f"HeyGen realtime_endpoint: {redact_secrets(self._heyGen_session.ws_url)}")
         logger.debug(f"HeyGen livekit URL: {self._heyGen_session.livekit_url}")
-        logger.debug(f"HeyGen livekit token: {self._heyGen_session.access_token}")
-        logger.info(
-            f"Full Link: https://meet.livekit.io/custom?liveKitUrl={self._heyGen_session.livekit_url}&token={self._heyGen_session.access_token}"
-        )
         logger.info("HeyGen session started")
 
+    @acquires("client")
     async def setup(self, setup: FrameProcessorSetup) -> None:
         """Setup the client and initialize the conversation.
 
@@ -199,9 +203,6 @@ class HeyGenClient:
         Args:
             setup: The frame processor setup configuration.
         """
-        if self._heyGen_session is not None:
-            logger.debug("heygen_session already initialized")
-            return
         self._task_manager = setup.task_manager
         try:
             await self._initialize()
@@ -211,71 +212,68 @@ class HeyGenClient:
                 self._callback_task_handler(self._event_queue),
                 f"{self}::event_callback_task",
             )
+
+            self._in_sample_rate = self._params.audio_in_sample_rate or setup.audio_in_sample_rate
+            self._out_sample_rate = (
+                self._params.audio_out_sample_rate or setup.audio_out_sample_rate
+            )
+            await self._ws_connect()
+            await self._livekit_connect()
+
+            self._keep_alive_task = self._task_manager.create_task(
+                self._keep_alive_handler(), name="HeyGenClient_KeepAlive"
+            )
+            self._call_event_callback(self._callbacks.on_connected)
         except Exception as e:
             logger.error(f"Failed to setup HeyGenClient: {e}")
-            await self.cleanup()
+            await self._teardown()
 
+    @releases("client")
     async def cleanup(self) -> None:
-        """Cleanup client resources.
+        """Cleanup client resources once the last processor is done with them."""
+        await self._teardown()
 
-        Closes the active HeyGen session and resets internal state.
-        """
+    async def _teardown(self) -> None:
+        """Close every connection and cancel every task, and can run again."""
         try:
-            if self._heyGen_session is not None:
-                await self._api.close_session(self._heyGen_session.session_id)
-                self._heyGen_session = None
-                self._connected = False
+            if self._keep_alive_task and self._task_manager:
+                await self._task_manager.cancel_task(self._keep_alive_task)
+                self._keep_alive_task = None
+
+            await self._ws_disconnect()
+            await self._livekit_disconnect()
 
             if self._event_task and self._task_manager:
                 await self._task_manager.cancel_task(self._event_task)
                 self._event_task = None
+
+            if self._heyGen_session is not None:
+                await self._api.close_session(self._heyGen_session.session_id)
+                self._heyGen_session = None
+                self._connected = False
         except Exception as e:
             logger.error(f"Exception during cleanup: {e}")
-
-    async def start(self, frame: StartFrame) -> None:
-        """Start the client and establish all necessary connections.
-
-        Initializes WebSocket and LiveKit connections using the provided configuration.
-        Sets up audio processing with the specified sample rates.
-
-        Args:
-            frame: Initial configuration frame containing audio parameters
-        """
-        if self._websocket:
-            logger.debug("heygen client already started")
-            return
-
-        logger.debug(f"HeyGenClient starting")
-        self._in_sample_rate = self._params.audio_in_sample_rate or frame.audio_in_sample_rate
-        self._out_sample_rate = self._params.audio_out_sample_rate or frame.audio_out_sample_rate
-        await self._ws_connect()
-        await self._livekit_connect()
-        self._keep_alive_task = self._task_manager.create_task(
-            self._keep_alive_handler(), name="HeyGenClient_KeepAlive"
-        )
-        self._call_event_callback(self._callbacks.on_connected)
 
     async def stop(self) -> None:
         """Stop the client and terminate all connections.
 
-        Disconnects from WebSocket and LiveKit endpoints, and performs cleanup.
+        Tears the connections down there and then, however many processors
+        still hold the client, since the session is ending for all of them.
         """
-        logger.debug(f"HeyGenVideoService stopping")
-        if self._keep_alive_task:
-            await self._task_manager.cancel_task(self._keep_alive_task)
-            self._keep_alive_task = None
-        await self._ws_disconnect()
-        await self._livekit_disconnect()
-        await self.cleanup()
+        logger.debug("HeyGenVideoService stopping")
+        await self._teardown()
 
     # websocket connection methods
     async def _ws_connect(self):
         """Connect to HeyGen websocket endpoint."""
         try:
             if self._websocket:
-                logger.debug(f"HeyGenClient ws already connected!")
+                logger.debug("HeyGenClient ws already connected!")
                 return
-            logger.debug(f"HeyGenClient ws connecting")
+            logger.debug("HeyGenClient ws connecting")
+            assert self._heyGen_session is not None
+            assert self._task_manager is not None
+
             self._websocket = await websocket_connect(
                 uri=self._heyGen_session.ws_url,
             )
@@ -313,8 +311,11 @@ class HeyGenClient:
         if event_type == "session.state_updated":
             state = event.get("state")
             logger.debug(f"HeyGenClient ws session state updated: {state}")
-        elif event_type == "agent.state":
-            logger.debug(f"HeyGenClient ws received agent status: {event}")
+        elif event_type == "agent.state_updated":
+            logger.debug(
+                f"HeyGenClient ws agent state updated: "
+                f"{event.get('previous_state')} -> {event.get('new_state')}"
+            )
         else:
             logger.trace(f"HeyGenClient ws received unknown event: {event_type}")
 
@@ -322,6 +323,9 @@ class HeyGenClient:
         """Disconnect from HeyGen websocket endpoint."""
         try:
             self._connected = False
+            if self._receive_task and self._task_manager:
+                await self._task_manager.cancel_task(self._receive_task)
+                self._receive_task = None
             if self._websocket:
                 await self._websocket.close()
         except Exception as e:
@@ -357,11 +361,15 @@ class HeyGenClient:
                 except Exception as e:
                     logger.warning(f"HeyGenClient: Keep-alive failed: {e}")
 
-    async def interrupt(self, event_id: str) -> None:
+    async def interrupt(self, event_id: str | None) -> None:
         """Interrupt the avatar's current action.
 
         Stops the current animation/speech and returns the avatar to idle state.
         Useful for handling user interruptions during avatar speech.
+
+        Args:
+            event_id: The event to interrupt, or None when the avatar is not
+                mid-utterance.
         """
         logger.debug("HeyGenClient interrupt")
         self._reset_audio_timing()
@@ -400,6 +408,22 @@ class HeyGenClient:
     def transport_ready(self) -> None:
         """Indicates that the output transport is ready and able to receive frames."""
         self._transport_ready = True
+
+    @property
+    def join_url(self) -> str | None:
+        """Get a LiveKit Meet link that joins the session as the user.
+
+        The link carries the session's client access token: anyone who has it
+        can join the session as the user while the token is valid, so hand it
+        only to that user and keep it out of logs.
+
+        Returns:
+            The link, or None while no session is active.
+        """
+        session = self._heyGen_session
+        if not session:
+            return None
+        return f"https://meet.livekit.io/custom?liveKitUrl={session.livekit_url}&token={session.access_token}"
 
     @property
     def out_sample_rate(self) -> int:
@@ -487,6 +511,8 @@ class HeyGenClient:
             participant_id: Identifier of the participant to capture audio from
             callback: Async function to handle received audio frames
         """
+        assert self._task_manager is not None
+
         logger.debug(
             f"capture_participant_audio: {participant_id}, sample_rate: {self._in_sample_rate}"
         )
@@ -518,6 +544,8 @@ class HeyGenClient:
             participant_id: Identifier of the participant to capture video from
             callback: Async function to handle received video frames
         """
+        assert self._task_manager is not None
+
         logger.debug(f"capture_participant_video: {participant_id}")
         self._video_frame_callback = callback
         if self._video_task is not None:
@@ -562,7 +590,7 @@ class HeyGenClient:
         except Exception as e:
             logger.error(f"Error processing audio frames: {e}")
         finally:
-            logger.debug(f"Audio frame processing ended.")
+            logger.debug("Audio frame processing ended.")
 
     async def _process_video_frames(self, stream: rtc.VideoStream):
         """Process video frames from LiveKit stream."""
@@ -582,8 +610,6 @@ class HeyGenClient:
                         size=(video_frame.width, video_frame.height),
                         format="RGB",
                     )
-                    image_frame.pts = frame_event.timestamp_us // 1000  # Convert to milliseconds
-
                     if self._transport_ready and self._video_frame_callback:
                         await self._video_frame_callback(image_frame)
                 except Exception as e:
@@ -591,10 +617,13 @@ class HeyGenClient:
         except Exception as e:
             logger.error(f"Error processing video frames: {e}")
         finally:
-            logger.debug(f"Video frame processing ended.")
+            logger.debug("Video frame processing ended.")
 
     async def _livekit_connect(self):
         """Connect to LiveKit room."""
+        assert self._heyGen_session is not None
+        assert self._task_manager is not None
+
         try:
             logger.debug(
                 f"HeyGenClient livekit connecting to room URL: {self._heyGen_session.livekit_url}"
@@ -620,6 +649,8 @@ class HeyGenClient:
                 publication: rtc.RemoteTrackPublication,
                 participant: rtc.RemoteParticipant,
             ):
+                assert self._task_manager is not None
+
                 if (
                     track.kind == rtc.TrackKind.KIND_VIDEO
                     and self._video_frame_callback is not None
@@ -693,10 +724,12 @@ class HeyGenClient:
         try:
             logger.debug("Starting LiveKit disconnect...")
             if self._video_task:
+                assert self._task_manager is not None
                 await self._task_manager.cancel_task(self._video_task)
                 self._video_task = None
 
             if self._audio_task:
+                assert self._task_manager is not None
                 await self._task_manager.cancel_task(self._audio_task)
                 self._audio_task = None
 
@@ -714,7 +747,8 @@ class HeyGenClient:
 
     def _call_event_callback(self, callback, *args):
         """Queue an event callback for async execution."""
-        self._event_queue.put_nowait((callback, *args))
+        if self._event_queue is not None:
+            self._event_queue.put_nowait((callback, *args))
 
     async def _callback_task_handler(self, queue: asyncio.Queue):
         """Handle queued callbacks from the specified queue."""
